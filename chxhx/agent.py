@@ -1,0 +1,431 @@
+"""chxhx 的通用编程 Agent 循环。"""
+
+import json
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import __version__
+from .api import DeepSeekClient
+from .errors import AgentError, ApiError
+from .material import build_user_content, load_materials, strip_images_from_content
+from .project import project_context
+from .prompts import (
+    continuation_message,
+    initial_message,
+    repair_message,
+    system_prompt,
+    truncation_message,
+)
+from .sessions import sanitize_messages, save_session
+from .storage import ensure_layout, logs_dir
+from .tools import READONLY_TOOLS, TOOL_SCHEMAS, ToolContext, execute_tool
+from .ui import Console, Spinner
+from .utils import ensure_dir, human_duration, is_relative_to, now_iso, truncate
+from .validator import validate_project
+
+
+@dataclass
+class AgentResult:
+    ok: bool
+    workspace: Path
+    summary: str = ""
+    mode: str = "code"
+    steps: int = 0
+    usage: dict = field(default_factory=dict)
+    error: str = ""
+    messages: list = field(default_factory=list)
+    session_id: str = ""
+    session_path: Path = None
+    log_path: Path = None
+    material_summary: str = ""
+    tests: dict = field(default_factory=dict)
+    validation: object = None
+    elapsed: float = 0.0
+    model: str = ""
+    limit_reached: bool = False
+    no_tool_failure: bool = False
+    files_written: int = 0
+
+    @property
+    def total_tokens(self):
+        return int(self.usage.get("total_tokens", 0) or 0)
+
+
+class RunLogger:
+    def __init__(self, mode):
+        ensure_layout()
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        self.path = logs_dir() / ("run-%s-%s.jsonl" % (stamp, mode))
+        ensure_dir(self.path.parent)
+        try:
+            self.path.touch(exist_ok=True)
+            self.path.chmod(0o600)
+        except OSError:
+            pass
+
+    def event(self, kind, data=None):
+        try:
+            with self.path.open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(
+                    {"ts": now_iso(), "type": kind, "data": _clean(data)},
+                    ensure_ascii=False,
+                ) + "\n")
+        except OSError:
+            pass
+
+
+def _clean(value, depth=0):
+    if depth > 4:
+        return "…"
+    if isinstance(value, str):
+        return value if len(value) <= 4000 else value[:4000] + "…"
+    if isinstance(value, dict):
+        return {key: ("<%d chars>" % len(item) if key in ("content", "arguments") and isinstance(item, str) and len(item) > 1500 else _clean(item, depth + 1)) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_clean(item, depth + 1) for item in value[:60]]
+    return value
+
+
+def _add_usage(total, usage):
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens"):
+        try:
+            total[key] = int(total.get(key, 0)) + int((usage or {}).get(key, 0) or 0)
+        except (TypeError, ValueError):
+            pass
+    if not total.get("total_tokens"):
+        total["total_tokens"] = int(total.get("prompt_tokens", 0)) + int(total.get("completion_tokens", 0))
+    return total
+
+
+def _assistant_message(result):
+    message = {"role": "assistant", "content": result.content or ""}
+    if result.tool_calls:
+        message["tool_calls"] = result.tool_calls
+    reasoning = result.message.get("reasoning_content")
+    if reasoning:
+        message["reasoning_content"] = reasoning
+    return message
+
+
+def _tool_label(name, args):
+    if not isinstance(args, dict):
+        return name
+    if name in ("read_file", "write_file", "append_file", "edit_file", "delete_path", "make_dir", "move_path", "copy_path"):
+        return "%s · %s" % (name, args.get("path") or args.get("source") or "")
+    if name == "run_command":
+        return "run_command · " + truncate(str(args.get("command", "")), 90, "…")
+    if name in ("search_text", "find_files"):
+        return "%s · %s" % (name, args.get("query") or args.get("pattern") or "")
+    if name == "update_plan":
+        return "update_plan · 更新计划"
+    if name == "finish":
+        return "finish · 提交"
+    return name
+
+
+def _print_result(console, name, output):
+    text = str(output or "")
+    if text.startswith("错误"):
+        console.error(truncate(text.splitlines()[0], 260, "…"))
+        return
+    if name == "run_command" or name == "run_tests":
+        console.detail(truncate(text.splitlines()[0], 180, "…"), indent=4)
+        return
+    if name == "read_file":
+        console.detail("已读取（内容发送给模型）", indent=4)
+        return
+    if name == "list_tree":
+        console.detail("已查看目录", indent=4)
+        return
+    if name in ("search_text", "find_files"):
+        console.detail(truncate(text.splitlines()[0], 180, "…"), indent=4)
+        return
+    if name == "update_plan":
+        console.detail("计划已更新", indent=4)
+        return
+    if name == "finish" and text.startswith("已完成"):
+        console.ok("任务完成")
+        return
+    console.detail(truncate(text, 220, "…"), indent=4)
+
+
+def _compact(messages, logger, console):
+    try:
+        size = sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
+    except (TypeError, ValueError):
+        size = 0
+    if size < 500000 or len(messages) < 24:
+        return messages
+    keep = 24
+    head = messages[:2]
+    middle = messages[2:-keep]
+    tail = messages[-keep:]
+    compacted = []
+    for message in middle:
+        role = message.get("role")
+        if role == "tool":
+            compacted.append({"role": "tool", "tool_call_id": message.get("tool_call_id", ""), "content": "[较早工具输出已压缩]"})
+        elif role == "assistant":
+            item = {"role": "assistant", "content": "" if message.get("tool_calls") else "[较早说明已省略]"}
+            if message.get("tool_calls"):
+                item["tool_calls"] = message["tool_calls"]
+            compacted.append(item)
+        else:
+            item = dict(message)
+            content = item.get("content", "")
+            if isinstance(content, list):
+                content = strip_images_from_content(content)
+            item["content"] = truncate(str(content), 1500, "…")
+            compacted.append(item)
+    note = {"role": "user", "content": "【上下文压缩】较早工具输出已省略。以当前文件为事实来源，需要时重新读取。"}
+    logger.event("compaction", {"before_chars": size, "messages": len(messages)})
+    if console:
+        console.detail("上下文较大，已压缩较早输出", indent=2)
+    return head + [note] + compacted + tail
+
+
+def run_agent(
+    workspace,
+    task,
+    cfg,
+    mode="code",
+    console=None,
+    history=None,
+    max_steps=None,
+    read_only=False,
+    assume_yes=False,
+    requirements=None,
+    session=None,
+    title=None,
+    validator=None,
+    allowed_roots=None,
+):
+    workspace = Path(workspace).resolve()
+    ensure_layout()
+    if not workspace.exists():
+        workspace.mkdir(parents=True, exist_ok=True)
+    if allowed_roots:
+        roots = [Path(root).expanduser().resolve() for root in allowed_roots]
+        if not any(workspace == root or is_relative_to(workspace, root) for root in roots):
+            raise AgentError(
+                "工作区被限制在 1503Dev 目录内：%s\n可用目录：%s"
+                % (workspace, "、".join(str(root) for root in roots))
+            )
+    console = console or Console()
+    read_only = read_only or mode in ("ask", "review")
+    if mode == "app" and validator is None:
+        validator = validate_project
+    logger = RunLogger(mode)
+    ensure_tool = requirements.ensure_command if requirements else None
+    if requirements:
+        try:
+            requirements.ensure_for_workspace(workspace)
+        except Exception as exc:
+            console.warn(str(exc))
+    try:
+        bundle = load_materials(ensure_tool=ensure_tool)
+    except Exception as exc:
+        raise AgentError(str(exc))
+    if bundle.count or console.verbose:
+        console.detail(bundle.summary(), indent=2)
+        for warning in bundle.warnings:
+            console.warn(warning)
+
+    context = project_context(workspace)
+    if history:
+        user_text = "用户新消息：\n" + (task or "").strip()
+        if bundle.text:
+            user_text += "\n\n" + bundle.text
+        user_content = build_user_content(user_text, bundle)
+        messages = list(history)
+    else:
+        user_content = build_user_content(
+            initial_message(task, context, mode=mode, material_summary=bundle.summary()),
+            bundle,
+        )
+        messages = [
+            {"role": "system", "content": system_prompt(mode=mode, workspace=str(workspace))},
+            {"role": "user", "content": user_content},
+        ]
+    logger.event("start", {
+        "task": task, "workspace": str(workspace), "mode": mode,
+        "model": cfg.model, "max_steps": max_steps or cfg.max_steps,
+        "material": bundle.to_dict(),
+    })
+    logger.event("message", {"role": "user", "content": strip_images_from_content(user_content), "material": bundle.summary()})
+
+    ctx = ToolContext(
+        workspace=workspace,
+        config=cfg,
+        console=console,
+        read_only=read_only,
+        assume_yes=assume_yes,
+        ensure_tool=ensure_tool,
+        confirm=console.confirm,
+        validator=validator,
+        allowed_roots=allowed_roots,
+        log_event=logger.event,
+    )
+    tools = [tool for tool in TOOL_SCHEMAS if tool["function"]["name"] not in ({"finish"} if read_only else set())]
+    if read_only:
+        tools = [tool for tool in tools if tool["function"]["name"] in READONLY_TOOLS]
+
+    def on_event(level, message):
+        if level == "warn":
+            console.warn(message)
+        elif level == "error":
+            console.error(message)
+        elif console.verbose:
+            console.detail(message, indent=2)
+
+    client = DeepSeekClient(
+        api_key=cfg.api_key, base_url=cfg.base_url, model=cfg.model,
+        thinking=cfg.thinking, max_tokens=cfg.max_tokens, timeout=cfg.timeout,
+        on_event=on_event,
+    )
+    used = {}
+    last_content = ""
+    model_name = cfg.model
+    steps = 0
+    nudges = 0
+    limit = max_steps or cfg.max_steps
+    started = time.time()
+    images_enabled = bool(bundle.images)
+    try:
+        for step in range(1, limit + 1):
+            steps = step
+            messages = _compact(messages, logger, console)
+            with Spinner(console, "DeepSeek 思考中（第 %d/%d 步）" % (step, limit)):
+                try:
+                    result = client.chat(messages, tools=tools, tool_choice="auto")
+                except ApiError as exc:
+                    if images_enabled and exc.status == 400:
+                        images_enabled = False
+                        console.warn("模型不接受图片素材，已改为只发送文本。")
+                        messages[-1]["content"] = strip_images_from_content(messages[-1].get("content", ""))
+                        result = client.chat(messages, tools=tools, tool_choice="auto")
+                    else:
+                        raise
+            model_name = result.model or model_name
+            _add_usage(used, result.usage)
+            logger.event("api", {"step": step, "usage": result.usage, "finish_reason": result.finish_reason,
+                                 "tools": [c.get("function", {}).get("name") for c in result.tool_calls],
+                                 "content": result.content})
+            if result.truncated:
+                if result.content:
+                    messages.append({"role": "assistant", "content": result.content})
+                messages.append({"role": "user", "content": truncation_message()})
+                continue
+            if not result.tool_calls:
+                last_content = result.content or ""
+                if mode in ("ask", "review"):
+                    ctx.finished = True
+                    ctx.summary = last_content
+                    break
+                messages.append({"role": "assistant", "content": last_content})
+                nudges += 1
+                if nudges >= 2:
+                    ctx.finished = False
+                    ctx.no_tool_failure = True
+                    ctx.summary = last_content
+                    logger.event("no_tool_failure", {"content": last_content})
+                    break
+                messages.append({"role": "user", "content": continuation_message()})
+                continue
+            nudges = 0
+            if result.content.strip():
+                console.detail("模型：" + truncate(result.content.strip().replace("\n", " "), 180, "…"), indent=2)
+            messages.append(_assistant_message(result))
+            for call in result.tool_calls:
+                name = call.get("function", {}).get("name", "")
+                raw = call.get("function", {}).get("arguments", "{}")
+                try:
+                    args = json.loads(raw) if isinstance(raw, str) else raw
+                except ValueError:
+                    args = raw
+                console.print("\n%s %s %s" % (
+                    console.magenta("▸"), console.bold("[%d/%d]" % (step, limit)),
+                    _tool_label(name, args if isinstance(args, dict) else {}),
+                ))
+                output = execute_tool(ctx, name, args)
+                _print_result(console, name, output)
+                logger.event("tool", {"name": name, "arguments": args, "result": output})
+                messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": truncate(output, 50000)})
+                if ctx.finished:
+                    break
+            if ctx.finished:
+                break
+    except ApiError as exc:
+        logger.event("api_error", {"error": str(exc)})
+        raise AgentError(str(exc))
+    except KeyboardInterrupt:
+        logger.event("interrupted", {})
+        raise
+    finally:
+        elapsed = time.time() - started
+
+    if session is not None:
+        session.messages = sanitize_messages(messages)
+        session.usage = used
+        session.summary = ctx.summary or last_content
+        session.mode = mode
+        session_path = save_session(session)
+        session_id = session.id
+    else:
+        session_path = None
+        session_id = ""
+
+    result = AgentResult(
+        ok=bool(ctx.finished),
+        workspace=workspace,
+        summary=ctx.summary or last_content,
+        mode=mode,
+        steps=steps,
+        usage=used,
+        messages=messages,
+        session_id=session_id,
+        session_path=session_path,
+        log_path=logger.path,
+        material_summary=bundle.summary(),
+        tests=ctx.last_tests,
+        validation=ctx.last_validation,
+        elapsed=elapsed,
+        model=model_name,
+        limit_reached=bool(steps >= limit and not ctx.finished),
+        no_tool_failure=bool(ctx.no_tool_failure),
+        files_written=int(ctx.stats.get("files_written", 0) or 0),
+    )
+    if not result.ok:
+        if result.limit_reached:
+            result.error = (
+                "已达到最大步数 %d，Agent 未完成。项目文件、会话和日志都已保留。\n"
+                "继续方式：\n"
+                "  1) chxhx chat --resume %s   （在 %s 里继续同一会话）\n"
+                "  2) chxhx config --max-steps %d 后重试\n"
+                "  3) app 项目用 chxhx improve %s \"继续完成未完成的部分\"\n"
+                "如果是工具反复失败导致卡住，先看日志再加大步数。"
+            ) % (limit, session_id or "<session-id>", workspace, min(400, limit * 2), workspace)
+        elif result.no_tool_failure:
+            if result.files_written:
+                result.error = (
+                    "模型停止调用工具，任务没有 finish；但已写入 %d 个文件，交付物路径：%s\n"
+                    "代码可能仍不完整，不要直接当作已完成。\n"
+                    "继续：chxhx chat --resume %s 后要求“检查并完成剩余部分”，或 chxhx improve %s \"继续完成\"。"
+                ) % (result.files_written, workspace, session_id or "<session-id>", workspace)
+            else:
+                result.error = (
+                    "模型连续两次只输出文本，没有调用 write_file / finish，所以交付物没有写入工作区。\n"
+                    "日志里的 HTML/代码只是模型回复，不是文件。\n"
+                    "处理：\n"
+                    "  1) 重新运行并明确要求“用 write_file 写入文件”；\n"
+                    "  2) 用 chxhx chat 在项目里继续，让它用工具落地；\n"
+                    "  3) 如果只是问代码，改用 chxhx ask；\n"
+                    "  4) 检查日志中是否有 write_file 错误（路径越界/权限/内容过大）。\n"
+                    "项目：%s\n会话：%s"
+                ) % (workspace, session_id or "<session-id>")
+        else:
+            result.error = "Agent 未完成（未调用 finish）"
+    logger.event("end", {"ok": result.ok, "steps": result.steps, "usage": used, "summary": result.summary})
+    return result

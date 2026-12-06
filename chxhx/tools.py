@@ -1,0 +1,635 @@
+"""chxhx 的编程工具。
+
+文件工具被限制在工作区内；run_command 允许真实 shell，但对安装、联网、
+删除大量文件、git push 等操作请求用户确认。
+"""
+
+import fnmatch
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .errors import ToolError
+from .project import (
+    git_available,
+    git_summary,
+    is_binary,
+    iter_files,
+    project_context,
+    test_command,
+)
+from .storage import backup_file
+from .utils import human_bytes, is_relative_to, read_text, truncate
+
+MAX_FILE_BYTES = 512 * 1024
+MAX_READ_BYTES = 240 * 1024
+MAX_OUTPUT = 300 * 1024
+PROTECTED = {".git", ".chxhx"}
+
+BLOCKED_PATTERNS = [
+    r"\bsudo\b", r"\bsu\s+-", r"\bdoas\b", r"\bmkfs\b", r"\bdd\s+if=",
+    r"\bshutdown\b", r"\breboot\b", r"\bpoweroff\b", r":\(\)\s*\{",
+    r">\s*/dev/sd", r"rm\s+-rf\s+/\s*$", r"rm\s+-rf\s+/\*",
+]
+CONFIRM_PATTERNS = [
+    r"\brm\s+-[a-z]*r", r"\brm\s+-[a-z]*f", r"\bpip3?\s+install\b",
+    r"\bnpm\s+(i|install)\b", r"\b(pnpm|yarn)\s+(add|install)\b",
+    r"\bpkg\s+install\b", r"\bapt(-get)?\s+install\b",
+    r"\bgit\s+push\b", r"\bgit\s+reset\s+--hard\b", r"\bgit\s+clean\b",
+    r"\bchmod\b", r"\bchown\b", r"\bcurl\b.*\|\s*(ba)?sh\b",
+    r"\bwget\b.*\|\s*(ba)?sh\b", r"\bssh\b", r"\bscp\b",
+]
+READONLY_ALLOW = re.compile(
+    r"^\s*(git\s+(status|diff|log|show|rev-parse)|"
+    r"ls|cat|head|tail|grep|rg|find|wc|du|file|stat|pwd|echo|"
+    r"python3?\s+-m\s+(pytest|unittest|json\.tool|compileall)|"
+    r"node\s+--check|npm\s+(test|run\s+test)|pytest|go\s+test|cargo\s+test)\b"
+)
+
+
+@dataclass
+class ToolContext:
+    workspace: Path
+    config: object
+    console: object = None
+    read_only: bool = False
+    assume_yes: bool = False
+    ensure_tool: object = None
+    confirm: object = None
+    finished: bool = False
+    summary: str = ""
+    plan: list = field(default_factory=list)
+    stats: dict = field(default_factory=dict)
+    last_tests: dict = field(default_factory=dict)
+    last_validation: object = None
+    validator: object = None
+    no_tool_failure: bool = False
+    allowed_roots: object = None
+    log_event: object = None
+
+    def __post_init__(self):
+        self.workspace = Path(self.workspace).resolve()
+        self.workspace.mkdir(parents=True, exist_ok=True)
+
+    def ask(self, message, default=False):
+        if self.assume_yes:
+            return True
+        if self.confirm:
+            return self.confirm(message, default)
+        return default
+
+
+def _error(message):
+    raise ToolError(message)
+
+
+def resolve_path(ctx, value, must_exist=False):
+    if not isinstance(value, str) or not value.strip():
+        _error("路径不能为空。")
+    if "\x00" in value:
+        _error("路径包含非法字符。")
+    raw = Path(value)
+    if raw.is_absolute():
+        target = raw.resolve()
+    else:
+        target = (ctx.workspace / raw).resolve()
+    if not is_relative_to(target, ctx.workspace):
+        _error("路径超出工作区：%s" % value)
+    roots = ctx.allowed_roots or [ctx.workspace]
+    if not any(is_relative_to(target, Path(root).resolve()) for root in roots):
+        _error("路径被限制在 ChxHx 的 1503Dev 工作区内：%s" % value)
+    for part in target.relative_to(ctx.workspace).parts:
+        if part in PROTECTED:
+            _error("不能访问受保护目录：%s" % part)
+    if must_exist and not target.exists():
+        _error("路径不存在：%s" % value)
+    return target
+
+
+def _rel(ctx, path):
+    try:
+        return str(Path(path).resolve().relative_to(ctx.workspace))
+    except ValueError:
+        return str(path)
+
+
+def _backup(path):
+    backup_file(path)
+
+
+def _write(ctx, target, content):
+    if ctx.read_only:
+        _error("只读模式不能写文件。")
+    if not isinstance(content, str):
+        _error("content 必须是字符串。")
+    data = content.encode("utf-8")
+    if len(data) > MAX_FILE_BYTES:
+        _error("文件内容超过 %s，请拆分写入。" % human_bytes(MAX_FILE_BYTES))
+    _backup(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(".chxhx-tmp-" + target.name)
+    tmp.write_text(content, encoding="utf-8", newline="\n")
+    os.replace(str(tmp), str(target))
+    ctx.stats["files_written"] = ctx.stats.get("files_written", 0) + 1
+    return len(data)
+
+
+def tool_list_tree(ctx, args):
+    path = args.get("path", ".")
+    depth = max(1, min(6, int(args.get("depth", 2) or 2)))
+    target = resolve_path(ctx, str(path), must_exist=True)
+    if target.is_file():
+        return "%s (%s)" % (_rel(ctx, target), human_bytes(target.stat().st_size))
+    lines = []
+    root = target
+    for item in sorted(root.rglob("*")):
+        try:
+            rel = item.relative_to(root)
+        except ValueError:
+            continue
+        if any(part in {".git", ".chxhx", "node_modules", "__pycache__", ".venv", "target", "dist"} for part in rel.parts):
+            continue
+        if len(rel.parts) > depth:
+            continue
+        relname = str(rel).replace("\\", "/")
+        if item.is_dir():
+            lines.append(relname + "/")
+        else:
+            try:
+                lines.append("%s (%s)" % (relname, human_bytes(item.stat().st_size)))
+            except OSError:
+                lines.append(relname)
+        if len(lines) >= 300:
+            lines.append("…")
+            break
+    return "工作区：%s\n" % _rel(ctx, root) + ("\n".join(lines) or "(空)")
+
+
+def tool_read_file(ctx, args):
+    path = args.get("path")
+    target = resolve_path(ctx, str(path), must_exist=True)
+    if target.is_dir():
+        _error("这是目录，请用 list_tree。")
+    if is_binary(target):
+        _error("二进制文件不能按文本读取。")
+    with open(target, "rb") as fh:
+        data = fh.read(MAX_READ_BYTES + 1)
+    text = data[:MAX_READ_BYTES].decode("utf-8", errors="replace")
+    start = max(1, int(args.get("start_line", 1) or 1))
+    limit = max(1, min(2000, int(args.get("max_lines", 500) or 500)))
+    lines = text.splitlines()
+    selected = lines[start - 1:start - 1 + limit]
+    width = len(str(start + len(selected)))
+    output = "\n".join("%*d| %s" % (width, i, line[:2000]) for i, line in enumerate(selected, start))
+    return "文件：%s（共 %d 行%s）\n%s" % (
+        _rel(ctx, target), len(lines),
+        "，已截断" if len(data) > MAX_READ_BYTES else "",
+        output or "（无内容）",
+    )
+
+
+def tool_write_file(ctx, args):
+    target = resolve_path(ctx, str(args.get("path")))
+    size = _write(ctx, target, args.get("content"))
+    return "已写入 %s（%s）。" % (_rel(ctx, target), human_bytes(size))
+
+
+def tool_append_file(ctx, args):
+    if ctx.read_only:
+        _error("只读模式不能写文件。")
+    target = resolve_path(ctx, str(args.get("path")))
+    content = args.get("content")
+    if not isinstance(content, str):
+        _error("content 必须是字符串。")
+    current = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
+    combined = current + content
+    size = _write(ctx, target, combined)
+    return "已追加到 %s（现在 %s）。" % (_rel(ctx, target), human_bytes(size))
+
+
+def tool_edit_file(ctx, args):
+    if ctx.read_only:
+        _error("只读模式不能修改文件。")
+    target = resolve_path(ctx, str(args.get("path")), must_exist=True)
+    old = args.get("old_text")
+    new = args.get("new_text")
+    if not isinstance(old, str) or not isinstance(new, str) or not old:
+        _error("old_text 和 new_text 必须是非空字符串。")
+    content = target.read_text(encoding="utf-8", errors="replace")
+    count = content.count(old)
+    if count == 0:
+        _error("没有找到 old_text；请先 read_file 确认原文。")
+    if count > 1 and not args.get("replace_all"):
+        _error("old_text 不唯一（出现 %d 次）；请提供更长上下文或 replace_all=true。" % count)
+    _backup(target)
+    target.write_text(content.replace(old, new, -1 if args.get("replace_all") else 1), encoding="utf-8", newline="\n")
+    return "已修改 %s（%d 处）。" % (_rel(ctx, target), count if args.get("replace_all") else 1)
+
+
+def tool_delete_path(ctx, args):
+    if ctx.read_only:
+        _error("只读模式不能删除。")
+    target = resolve_path(ctx, str(args.get("path")), must_exist=True)
+    if target == ctx.workspace:
+        _error("不能删除工作区根目录。")
+    if target.is_dir():
+        if not args.get("recursive"):
+            _error("目录需要 recursive=true。")
+        if not ctx.ask("删除目录 %s 及其内容？" % _rel(ctx, target), default=False):
+            _error("用户拒绝删除。")
+        shutil.rmtree(str(target))
+    else:
+        _backup(target)
+        target.unlink()
+    return "已删除 %s。" % _rel(ctx, target)
+
+
+def tool_make_dir(ctx, args):
+    if ctx.read_only:
+        _error("只读模式不能创建目录。")
+    target = resolve_path(ctx, str(args.get("path")))
+    target.mkdir(parents=True, exist_ok=True)
+    return "已创建目录 %s。" % _rel(ctx, target)
+
+
+def tool_move_path(ctx, args):
+    if ctx.read_only:
+        _error("只读模式不能移动文件。")
+    src = resolve_path(ctx, str(args.get("source")), must_exist=True)
+    dst = resolve_path(ctx, str(args.get("destination")))
+    if dst.exists() and not args.get("overwrite"):
+        _error("目标已存在：%s" % _rel(ctx, dst))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dst))
+    return "已移动 %s → %s。" % (_rel(ctx, src), _rel(ctx, dst))
+
+
+def tool_copy_path(ctx, args):
+    if ctx.read_only:
+        _error("只读模式不能复制文件。")
+    src = resolve_path(ctx, str(args.get("source")), must_exist=True)
+    dst = resolve_path(ctx, str(args.get("destination")))
+    if dst.exists() and not args.get("overwrite"):
+        _error("目标已存在：%s" % _rel(ctx, dst))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_dir():
+        shutil.copytree(str(src), str(dst))
+    else:
+        shutil.copy2(str(src), str(dst))
+    return "已复制 %s → %s。" % (_rel(ctx, src), _rel(ctx, dst))
+
+
+def tool_search_text(ctx, args):
+    query = args.get("query")
+    if not isinstance(query, str) or not query:
+        _error("query 不能为空。")
+    include = args.get("include") or "*"
+    regex = bool(args.get("regex"))
+    case = bool(args.get("case_sensitive"))
+    if regex:
+        try:
+            pattern = re.compile(query, 0 if case else re.I)
+        except re.error as exc:
+            _error("正则错误：%s" % exc)
+    else:
+        needle = query if case else query.lower()
+    results = []
+    for path, rel in iter_files(ctx.workspace, max_files=5000):
+        if not fnmatch.fnmatch(path.name, include):
+            continue
+        if is_binary(path):
+            continue
+        try:
+            if path.stat().st_size > 2 * 1024 * 1024:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            hit = bool(pattern.search(line)) if regex else ((query if case else query.lower()) in (line if case else line.lower()))
+            if hit:
+                results.append("%s:%d: %s" % (str(rel).replace("\\", "/"), lineno, line.strip()[:300]))
+                if len(results) >= 120:
+                    break
+        if len(results) >= 120:
+            break
+    return "\n".join(results) if results else "没有找到 %r。" % query
+
+
+def tool_find_files(ctx, args):
+    pattern = args.get("pattern") or "*"
+    results = []
+    for path, rel in iter_files(ctx.workspace, max_files=5000):
+        relname = str(rel).replace("\\", "/")
+        if fnmatch.fnmatch(relname, pattern) or fnmatch.fnmatch(path.name, pattern):
+            results.append(relname)
+            if len(results) >= 300:
+                break
+    return "\n".join(results) if results else "没有匹配 %s 的文件。" % pattern
+
+
+def _capture(args, cwd, timeout, env, limit=MAX_OUTPUT):
+    proc = subprocess.Popen(args, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    def drain(stream):
+        data = bytearray()
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            if len(data) < limit:
+                data.extend(chunk[:limit - len(data)])
+        return bytes(data).decode("utf-8", errors="replace")
+    out, err = [], []
+    threads = [
+        threading.Thread(target=lambda: out.append(drain(proc.stdout)), daemon=True),
+        threading.Thread(target=lambda: err.append(drain(proc.stderr)), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    timed_out = False
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        try:
+            code = proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            code = 124
+    for thread in threads:
+        thread.join(timeout=2)
+    for stream in (proc.stdout, proc.stderr):
+        try:
+            stream.close()
+        except (AttributeError, OSError):
+            pass
+    return code, out[0] if out else "", err[0] if err else "", timed_out
+
+
+def _check_cd_roots(ctx, command):
+    if not ctx.allowed_roots:
+        return
+    for match in re.finditer(r"(?:^|[;&|]\s*)cd\s+([^\s;&|]+)", command):
+        raw = match.group(1).strip("\"'")
+        if not raw or raw.startswith("$"):
+            continue
+        target = Path(raw).expanduser()
+        if not target.is_absolute():
+            target = ctx.workspace / target
+        target = target.resolve()
+        if not any(is_relative_to(target, Path(root).resolve()) for root in ctx.allowed_roots):
+            _error("cd 目标被限制在 ChxHx 的 1503Dev 工作区内：%s" % raw)
+
+
+def tool_run_command(ctx, args):
+    command = args.get("command")
+    if not isinstance(command, str) or not command.strip():
+        _error("command 不能为空。")
+    if ctx.read_only and not READONLY_ALLOW.match(command):
+        _error("只读模式只允许 git status/diff/log、读取/搜索、测试等只读命令。")
+    if not ctx.config.allow_shell:
+        _error("配置禁用了 shell。")
+    _check_cd_roots(ctx, command)
+    lowered = command.lower()
+    for pattern in BLOCKED_PATTERNS:
+        if re.search(pattern, lowered):
+            _error("命令被安全策略阻止：%s" % command)
+    for pattern in CONFIRM_PATTERNS:
+        if re.search(pattern, lowered):
+            if not ctx.ask("执行可能修改环境/外部状态的命令？\n  %s" % command, default=False):
+                _error("用户拒绝执行该命令。")
+            break
+    timeout = max(1, min(600, int(args.get("timeout", 120) or 120)))
+    env = os.environ.copy()
+    env["CHXHX_WORKSPACE"] = str(ctx.workspace)
+    env.pop("DEEPSEEK_API_KEY", None)
+    env.pop("CHXHX_API_KEY", None)
+    started = time.time()
+    if os.name == "nt":
+        argv = ["cmd.exe", "/c", command]
+    else:
+        argv = ["/bin/sh", "-lc", command]
+    code, out, err, timed_out = _capture(argv, ctx.workspace, timeout, env)
+    elapsed = time.time() - started
+    ctx.stats["commands"] = ctx.stats.get("commands", 0) + 1
+    if timed_out:
+        return "命令超时（%ss，已终止）。\nstdout:\n%s\nstderr:\n%s" % (
+            timeout, truncate(out, 8000), truncate(err, 4000))
+    result = "退出码：%d（%.1fs）\n" % (code, elapsed)
+    if out:
+        result += "stdout:\n" + truncate(out, 12000) + "\n"
+    if err:
+        result += "stderr:\n" + truncate(err, 8000) + "\n"
+    if not out and not err:
+        result += "（无输出）"
+    return result.strip()
+
+
+def tool_run_tests(ctx, args):
+    cmd, reason = test_command(ctx.workspace)
+    if not cmd:
+        _error("没有检测到测试命令。请用 run_command 指定。")
+    timeout = max(10, min(900, int(args.get("timeout", 300) or 300)))
+    result = tool_run_command(ctx, {"command": cmd, "timeout": timeout})
+    ctx.last_tests = {"command": cmd, "reason": reason, "result": truncate(result, 12000)}
+    return "测试命令：%s\n%s" % (cmd, result)
+
+
+def tool_git_status(ctx, args):
+    if not git_available(ctx.workspace):
+        _error("当前工作区不是 Git 仓库。")
+    result = tool_run_command(ctx, {"command": "git status --short --branch", "timeout": 30})
+    return result
+
+
+def tool_git_diff(ctx, args):
+    if not git_available(ctx.workspace):
+        _error("当前工作区不是 Git 仓库。")
+    staged = bool(args.get("staged"))
+    path = args.get("path")
+    cmd = "git diff"
+    if staged:
+        cmd += " --cached"
+    if path:
+        safe = str(path).replace("'", "'\\''")
+        cmd += " -- '%s'" % safe
+    return tool_run_command(ctx, {"command": cmd, "timeout": 30})
+
+
+def tool_git_log(ctx, args):
+    if not git_available(ctx.workspace):
+        _error("当前工作区不是 Git 仓库。")
+    limit = max(1, min(30, int(args.get("limit", 8) or 8)))
+    return tool_run_command(ctx, {"command": "git log -%d --oneline --decorate" % limit, "timeout": 30})
+
+
+def tool_git_commit(ctx, args):
+    if ctx.read_only:
+        _error("只读模式不能提交。")
+    if not git_available(ctx.workspace):
+        _error("当前工作区不是 Git 仓库。")
+    message = args.get("message")
+    if not isinstance(message, str) or not message.strip():
+        _error("提交信息不能为空。")
+    add_all = args.get("add_all", True)
+    if not ctx.ask("创建 Git 提交？\n  %s" % message.strip(), default=False):
+        _error("用户拒绝提交。")
+    if add_all:
+        code, out, err, _ = _capture(["git", "add", "-A"], ctx.workspace, 30, os.environ.copy())
+        if code != 0:
+            _error("git add 失败：%s" % (err or out))
+    code, out, err, _ = _capture(
+        ["git", "commit", "-m", message.strip()], ctx.workspace, 120, os.environ.copy()
+    )
+    result = "退出码：%d\n" % code
+    if out:
+        result += out
+    if err:
+        result += "\n" + err
+    return result.strip()
+
+
+def tool_update_plan(ctx, args):
+    plan = args.get("items")
+    if not isinstance(plan, list) or not plan:
+        _error("items 必须是非空数组。")
+    ctx.plan = [str(item)[:300] for item in plan[:12]]
+    if ctx.console:
+        ctx.console.detail("计划：", indent=2)
+        for index, item in enumerate(ctx.plan, 1):
+            ctx.console.detail("%d. %s" % (index, item), indent=4)
+    return "计划已更新：\n" + "\n".join("%d. %s" % (i, item) for i, item in enumerate(ctx.plan, 1))
+
+
+def tool_finish(ctx, args):
+    summary = args.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        _error("summary 不能为空。")
+    if ctx.read_only:
+        _error("只读模式没有 finish。")
+    if ctx.validator:
+        report = ctx.validator(ctx.workspace)
+        ctx.last_validation = report
+        if not getattr(report, "ok", False):
+            detail = getattr(report, "text", lambda **_: str(report))()
+            return "应用校验未通过，不能结束。请修复后再次 finish。\n" + detail[:12000]
+    # 检查空白错误
+    if git_available(ctx.workspace):
+        code, out, err, _ = _capture(["git", "diff", "--check"], ctx.workspace, 30, os.environ.copy())
+        if code != 0:
+            return "Git diff --check 未通过，不能结束：\n%s" % (out or err)
+    # 自动测试（如果检测到测试）
+    if getattr(ctx.config, "auto_verify", True):
+        cmd, reason = test_command(ctx.workspace)
+        if cmd:
+            result = tool_run_tests(ctx, {"timeout": 300})
+            if not re.search(r"退出码：0\b", result):
+                return "自动测试未通过，不能结束。请修复后再次 finish。\n" + result
+    ctx.finished = True
+    ctx.summary = summary.strip()[:4000]
+    return "已完成并通过基础检查。\n" + ctx.summary
+
+
+TOOL_SCHEMAS = [
+    {"type": "function", "function": {"name": "list_tree", "description": "列出工作区目录树。",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "depth": {"type": "integer"}}}}},
+    {"type": "function", "function": {"name": "read_file", "description": "读取工作区文本文件（带行号）。",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "start_line": {"type": "integer"}, "max_lines": {"type": "integer"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "write_file", "description": "创建/覆盖文件。",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
+    {"type": "function", "function": {"name": "append_file", "description": "追加文件内容。",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
+    {"type": "function", "function": {"name": "edit_file", "description": "精确替换文件中的唯一文本。",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}, "replace_all": {"type": "boolean"}}, "required": ["path", "old_text", "new_text"]}}},
+    {"type": "function", "function": {"name": "delete_path", "description": "删除文件或目录。",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "recursive": {"type": "boolean"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "make_dir", "description": "创建目录。",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "move_path", "description": "移动/重命名文件或目录。",
+     "parameters": {"type": "object", "properties": {"source": {"type": "string"}, "destination": {"type": "string"}, "overwrite": {"type": "boolean"}}, "required": ["source", "destination"]}}},
+    {"type": "function", "function": {"name": "copy_path", "description": "复制文件或目录。",
+     "parameters": {"type": "object", "properties": {"source": {"type": "string"}, "destination": {"type": "string"}, "overwrite": {"type": "boolean"}}, "required": ["source", "destination"]}}},
+    {"type": "function", "function": {"name": "search_text", "description": "在工作区文本文件中搜索。",
+     "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "include": {"type": "string"}, "regex": {"type": "boolean"}, "case_sensitive": {"type": "boolean"}}, "required": ["query"]}}},
+    {"type": "function", "function": {"name": "find_files", "description": "用 glob 查找文件。",
+     "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}}},
+    {"type": "function", "function": {"name": "run_command", "description": "在工作区运行 shell 命令；危险/安装/联网操作会请求确认。",
+     "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}}, "required": ["command"]}}},
+    {"type": "function", "function": {"name": "run_tests", "description": "自动检测并运行项目测试。",
+     "parameters": {"type": "object", "properties": {"timeout": {"type": "integer"}}}}},
+    {"type": "function", "function": {"name": "git_status", "description": "查看 Git 状态。", "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {"name": "git_diff", "description": "查看 Git diff。",
+     "parameters": {"type": "object", "properties": {"staged": {"type": "boolean"}, "path": {"type": "string"}}}}},
+    {"type": "function", "function": {"name": "git_log", "description": "查看最近提交。",
+     "parameters": {"type": "object", "properties": {"limit": {"type": "integer"}}}}},
+    {"type": "function", "function": {"name": "git_commit", "description": "创建 Git 提交（会请求确认）。",
+     "parameters": {"type": "object", "properties": {"message": {"type": "string"}, "add_all": {"type": "boolean"}}, "required": ["message"]}}},
+    {"type": "function", "function": {"name": "update_plan", "description": "更新任务计划。",
+     "parameters": {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "string"}}}, "required": ["items"]}}},
+    {"type": "function", "function": {"name": "finish", "description": "完成任务；会做 git diff --check 和自动测试，失败会拒绝结束。",
+     "parameters": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}}},
+]
+
+TOOL_FUNCTIONS = {
+    "list_tree": tool_list_tree,
+    "read_file": tool_read_file,
+    "write_file": tool_write_file,
+    "append_file": tool_append_file,
+    "edit_file": tool_edit_file,
+    "delete_path": tool_delete_path,
+    "make_dir": tool_make_dir,
+    "move_path": tool_move_path,
+    "copy_path": tool_copy_path,
+    "search_text": tool_search_text,
+    "find_files": tool_find_files,
+    "run_command": tool_run_command,
+    "run_tests": tool_run_tests,
+    "git_status": tool_git_status,
+    "git_diff": tool_git_diff,
+    "git_log": tool_git_log,
+    "git_commit": tool_git_commit,
+    "update_plan": tool_update_plan,
+    "finish": tool_finish,
+}
+
+READONLY_TOOLS = {
+    "list_tree", "read_file", "search_text", "find_files", "run_command",
+    "run_tests", "git_status", "git_diff", "git_log",
+}
+
+
+def execute_tool(ctx, name, arguments):
+    func = TOOL_FUNCTIONS.get(name)
+    if not func:
+        return "错误：未知工具 %s。可用工具：%s" % (name, ", ".join(sorted(TOOL_FUNCTIONS)))
+    if ctx.read_only and name not in READONLY_TOOLS:
+        return "错误：只读模式不允许工具 %s。" % name
+    if arguments is None:
+        arguments = {}
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return "错误：工具参数不是有效 JSON：%s" % truncate(arguments, 500)
+    if not isinstance(arguments, dict):
+        return "错误：工具参数必须是对象。"
+    try:
+        result = func(ctx, arguments)
+        if ctx.log_event:
+            ctx.log_event("tool", {"name": name, "arguments": arguments, "result": str(result)[:3000]})
+        return str(result)
+    except ToolError as exc:
+        if ctx.log_event:
+            ctx.log_event("tool_error", {"name": name, "error": str(exc)})
+        return "错误：%s" % exc
+    except Exception as exc:
+        if ctx.log_event:
+            ctx.log_event("tool_exception", {"name": name, "error": "%s: %s" % (type(exc).__name__, exc)})
+        return "工具异常：%s: %s" % (type(exc).__name__, exc)

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chxhx-agent"
+version = "1.0.1+build2"
+description = "A general coding agent framework for Android/Termux."
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "1503Dev 开发组" }]
+keywords = ["termux", "android", "coding-agent", "ai", "cli", "llm"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: Android",
+  "License :: OSI Approved :: MIT License",
+]
+
+[project.scripts]
+chxhx = "chxhx.cli:main"
+
+[tool.setuptools]
+packages = ["chxhx"]
+
+[tool.setuptools.package-data]
+chxhx = ["templates/demo/*"]

@@ -1,0 +1,10 @@
+include README.md
+include LICENSE
+include CHANGELOG.md
+include SECURITY.md
+include install.sh
+include uninstall.sh
+recursive-include docs *
+recursive-include chxhx/templates *
+global-exclude __pycache__
+global-exclude *.py[cod]

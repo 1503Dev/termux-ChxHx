@@ -1,0 +1,222 @@
+"""chxhx 配置。"""
+
+import json
+import os
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from .errors import ConfigError
+from .storage import AUTHOR, config_path, default_projects_dir
+from .utils import (
+    ensure_dir,
+    mask_secret,
+    now_iso,
+    parse_hex_color,
+    read_json,
+    safe_package_name,
+    slugify,
+    write_json,
+)
+
+DEFAULT_BASE_URL = "https://api.deepseek.com"
+DEFAULT_MODEL = "deepseek-flash"
+APP_META_FILE = "app.json"
+
+
+def _bool(value, default):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "y", "是"):
+        return True
+    if text in ("0", "false", "no", "off", "n", "否"):
+        return False
+    return default
+
+
+def _int(value, default, low, high):
+    try:
+        return max(low, min(high, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+@dataclass
+class Config:
+    api_key: str = ""
+    base_url: str = DEFAULT_BASE_URL
+    model: str = DEFAULT_MODEL
+    thinking: bool = False
+    max_steps: int = 80
+    max_tokens: int = 16384
+    timeout: int = 240
+    auto_verify: bool = True
+    allow_shell: bool = True
+    confirmation: bool = True
+    max_context_chars: int = 600000
+    projects_dir: str = ""
+    android_jar: str = ""
+    auto_apk: bool = True
+
+    def __post_init__(self):
+        self.base_url = normalize_base_url(self.base_url)
+        self.api_key = (self.api_key or "").strip()
+        self.model = (self.model or DEFAULT_MODEL).strip()
+        self.max_steps = _int(self.max_steps, 80, 5, 400)
+        self.max_tokens = _int(self.max_tokens, 16384, 512, 131072)
+        self.timeout = _int(self.timeout, 240, 20, 1200)
+        self.thinking = _bool(self.thinking, False)
+        self.auto_verify = _bool(self.auto_verify, True)
+        self.allow_shell = _bool(self.allow_shell, True)
+        self.confirmation = _bool(self.confirmation, True)
+        self.max_context_chars = _int(self.max_context_chars, 600000, 100000, 2000000)
+        self.projects_dir = str(Path(self.projects_dir).expanduser()) if self.projects_dir else str(default_projects_dir())
+        self.android_jar = str(Path(self.android_jar).expanduser()) if self.android_jar else ""
+        self.auto_apk = _bool(self.auto_apk, True)
+
+    def projects_path(self):
+        return Path(self.projects_dir).expanduser().resolve()
+
+    def masked_key(self):
+        return mask_secret(self.api_key)
+
+    def to_dict(self):
+        return asdict(self)
+
+
+def normalize_base_url(value):
+    value = (value or DEFAULT_BASE_URL).strip()
+    if not value:
+        value = DEFAULT_BASE_URL
+    if "://" not in value:
+        value = "https://" + value
+    return value.rstrip("/")
+
+
+def load_config(path=None):
+    path = Path(path) if path else config_path()
+    data = {}
+    if path.exists():
+        try:
+            raw = path.read_text(encoding="utf-8-sig")
+            data = json.loads(raw) if raw.strip() else {}
+        except (OSError, ValueError) as exc:
+            raise ConfigError("配置文件损坏：%s（%s）" % (path, exc))
+        if not isinstance(data, dict):
+            raise ConfigError("配置文件必须是 JSON 对象：%s" % path)
+    cfg = Config()
+    for key in cfg.to_dict():
+        if key in data and data[key] is not None:
+            setattr(cfg, key, data[key])
+    cfg.__post_init__()
+    if os.environ.get("DEEPSEEK_API_KEY"):
+        cfg.api_key = os.environ["DEEPSEEK_API_KEY"].strip()
+    if os.environ.get("DEEPSEEK_BASE_URL"):
+        cfg.base_url = normalize_base_url(os.environ["DEEPSEEK_BASE_URL"])
+    if os.environ.get("DEEPSEEK_MODEL"):
+        cfg.model = os.environ["DEEPSEEK_MODEL"].strip()
+    if os.environ.get("CHXHX_THINKING") is not None:
+        cfg.thinking = _bool(os.environ.get("CHXHX_THINKING"), cfg.thinking)
+    if os.environ.get("CHXHX_MAX_STEPS"):
+        cfg.max_steps = _int(os.environ.get("CHXHX_MAX_STEPS"), cfg.max_steps, 5, 400)
+    if os.environ.get("CHXHX_ALLOW_SHELL") is not None:
+        cfg.allow_shell = _bool(os.environ.get("CHXHX_ALLOW_SHELL"), cfg.allow_shell)
+    if os.environ.get("CHXHX_AUTO_VERIFY") is not None:
+        cfg.auto_verify = _bool(os.environ.get("CHXHX_AUTO_VERIFY"), cfg.auto_verify)
+    if os.environ.get("CHXHX_PROJECTS_DIR"):
+        cfg.projects_dir = os.environ["CHXHX_PROJECTS_DIR"].strip()
+    if os.environ.get("CHXHX_ANDROID_JAR"):
+        cfg.android_jar = os.environ["CHXHX_ANDROID_JAR"].strip()
+    if os.environ.get("CHXHX_AUTO_APK") is not None:
+        cfg.auto_apk = _bool(os.environ.get("CHXHX_AUTO_APK"), cfg.auto_apk)
+    cfg.__post_init__()
+    return cfg
+
+
+def save_config(cfg):
+    path = config_path()
+    ensure_dir(path.parent)
+    write_json(path, cfg.to_dict())
+    try:
+        os.chmod(str(path), 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def project_meta_defaults(project, title=None, target="web"):
+    project = Path(project).resolve()
+    slug = slugify(project.name, "app")
+    title = title or project.name
+    return {
+        "title": title,
+        "slug": slug,
+        "description": "",
+        "target": target,
+        "package": safe_package_name(slug),
+        "version": "1.0.0",
+        "theme_color": "#0F766E",
+        "background_color": "#F8FAFC",
+        "entry": "index.html" if target == "web" else "main.py",
+        "icon": "icon.svg" if target == "web" else "",
+        "created_at": now_iso(),
+        "generator": "ChxHx 1.0.1 build2",
+        "author": AUTHOR,
+    }
+
+
+def load_app_meta(project, create=False):
+    project = Path(project).resolve()
+    meta_path = project / APP_META_FILE
+    data = read_json(meta_path, default=None)
+    if not isinstance(data, dict):
+        if not create:
+            return project_meta_defaults(project)
+        data = project_meta_defaults(project)
+    merged = project_meta_defaults(project)
+    merged.update({key: value for key, value in data.items() if value is not None})
+    merged["title"] = str(merged.get("title") or project.name).strip()[:80]
+    merged["target"] = "python" if str(merged.get("target", "web")).lower() == "python" else "web"
+    merged["slug"] = slugify(str(merged.get("slug") or project.name), "app")
+    merged["package"] = str(merged.get("package") or safe_package_name(merged["slug"])).strip()
+    merged["theme_color"] = parse_hex_color(merged.get("theme_color"), "#0F766E")
+    merged["background_color"] = parse_hex_color(merged.get("background_color"), "#F8FAFC")
+    merged["version"] = str(merged.get("version") or "1.0.0")[:24]
+    merged["entry"] = str(merged.get("entry") or ("main.py" if merged["target"] == "python" else "index.html"))
+    merged["description"] = str(merged.get("description") or "")[:500]
+    merged["author"] = str(merged.get("author") or AUTHOR)[:80]
+    return merged
+
+
+def save_app_meta(project, meta):
+    return write_json(Path(project).resolve() / APP_META_FILE, meta)
+
+
+def find_project(value=".", must_exist=True, projects_dir=None):
+    path = Path(value).expanduser()
+    search_dir = Path(projects_dir).expanduser() if projects_dir else default_projects_dir()
+    candidates = []
+    if path.is_absolute():
+        candidates.append(path)
+    else:
+        candidates.append(Path.cwd() / path)
+        if search_dir.exists():
+            candidates.append(search_dir / path)
+            for child in search_dir.iterdir():
+                if child.is_dir() and child.name == path.name:
+                    candidates.append(child)
+    for candidate in candidates:
+        try:
+            candidate = candidate.resolve()
+        except OSError:
+            continue
+        if candidate.is_dir():
+            if (candidate / APP_META_FILE).exists() or (candidate / "index.html").exists() or (candidate / "main.py").exists():
+                return candidate
+        elif candidate.is_file() and candidate.name == APP_META_FILE:
+            return candidate.parent
+    if must_exist:
+        raise ConfigError("找不到项目：%s" % value)
+    return (Path.cwd() / path).resolve()

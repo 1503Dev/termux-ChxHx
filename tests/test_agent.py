@@ -1,0 +1,123 @@
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from chxhx.agent import run_agent
+from chxhx.config import Config
+from chxhx.sessions import load_session, new_session
+from tests.fake_server import FakeDeepSeekServer
+from tests.support import cleanup, make_temp
+
+
+def actions():
+    return [
+        {"tool": {"name": "write_file", "args": {
+            "path": "hello.py",
+            "content": "def add(a, b):\n    return a + b\n",
+        }}},
+        {"tool": {"name": "write_file", "args": {
+            "path": "test_hello.py",
+            "content": (
+                "import unittest\n"
+                "from hello import add\n\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n\n"
+                "if __name__ == '__main__':\n"
+                "    unittest.main()\n"
+            ),
+        }}},
+        {"tool": {"name": "run_tests", "args": {}}},
+        {"tool": {"name": "finish", "args": {"summary": "实现了 add 并添加测试。"}}},
+    ]
+
+
+class AgentTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = make_temp("chxhx-agent-")
+        self.workspace = self.tmp / "workspace"
+        self.workspace.mkdir()
+        self.env = mock.patch.dict(os.environ, {
+            "CHXHX_HOME": str(self.tmp / "home"),
+            "CHXHX_WORKSPACE": str(self.workspace),
+            "CHXHX_MATERIALS": str(self.tmp / "materials"),
+        }, clear=False)
+        self.env.start()
+        self.cfg = Config(api_key="sk-test", auto_verify=True)
+
+    def tearDown(self):
+        self.env.stop()
+        cleanup(self.tmp)
+
+    def test_code_agent_loop(self):
+        server = FakeDeepSeekServer(actions())
+        with server:
+            self.cfg.base_url = server.base_url
+            session = new_session(self.workspace, "code", "test")
+            result = run_agent(
+                self.workspace, "实现 add 函数并写测试", self.cfg,
+                mode="code", session=session,
+            )
+        self.assertTrue(result.ok, result.error + "\n" + result.summary)
+        self.assertTrue((self.workspace / "hello.py").exists())
+        self.assertTrue((self.workspace / "test_hello.py").exists())
+        self.assertIn("退出码：0", result.tests.get("result", ""))
+        self.assertTrue(result.session_path.exists())
+        loaded = load_session(result.session_id)
+        self.assertIsNotNone(loaded)
+        self.assertTrue(loaded.messages)
+
+    def test_readonly_ask(self):
+        server = FakeDeepSeekServer([{"content": "这是只读回答。"}])
+        with server:
+            self.cfg.base_url = server.base_url
+            result = run_agent(
+                self.workspace, "解释代码", self.cfg, mode="ask",
+                session=new_session(self.workspace, "ask", "q"),
+            )
+        self.assertTrue(result.ok)
+        self.assertEqual(result.summary, "这是只读回答。")
+        self.assertFalse((self.workspace / "hello.py").exists())
+
+    def test_limit_reached_reports_resume(self):
+        server = FakeDeepSeekServer([
+            {"tool": {"name": "write_file", "args": {"path": "only.txt", "content": "x"}}},
+        ])
+        with server:
+            self.cfg.base_url = server.base_url
+            result = run_agent(
+                self.workspace, "写一个文件但不要结束", self.cfg,
+                mode="code", max_steps=1,
+                session=new_session(self.workspace, "code", "limit"),
+            )
+        self.assertFalse(result.ok)
+        self.assertTrue(result.limit_reached)
+        self.assertIn("最大步数", result.error)
+        self.assertIn("chat --resume", result.error)
+        self.assertTrue((self.workspace / "only.txt").exists())
+
+    def test_text_only_is_not_a_deliverable(self):
+        server = FakeDeepSeekServer([
+            {"content": "<html><body>Minecraft</body></html>"},
+            {"content": "代码已经给你了。"},
+        ])
+        with server:
+            self.cfg.base_url = server.base_url
+            result = run_agent(
+                self.workspace, "写一个 Minecraft 网页", self.cfg,
+                mode="code", session=new_session(self.workspace, "code", "text-only"),
+            )
+        self.assertFalse(result.ok)
+        self.assertTrue(result.no_tool_failure)
+        self.assertIn("没有调用 write_file", result.error)
+        self.assertEqual(list(self.workspace.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

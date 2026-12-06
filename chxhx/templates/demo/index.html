@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0F766E">
+  <meta name="description" content="微光记账：离线、轻量的每日本月记账应用">
+  <title>微光记账</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo" aria-hidden="true">
+          <svg viewBox="0 0 48 48" width="42" height="42" role="img" aria-label="微光记账">
+            <rect width="48" height="48" rx="14" fill="#0F766E"></rect>
+            <path d="M27 8 14 26h9l-2 14 13-19h-9l2-13Z" fill="#fff"></path>
+          </svg>
+        </span>
+        <div>
+          <p class="eyebrow">离线记账</p>
+          <h1>微光记账</h1>
+        </div>
+      </div>
+      <button class="icon-btn" id="btn-add" type="button" aria-label="新增一笔">+</button>
+    </header>
+
+    <main>
+      <section class="view active" id="view-list" aria-labelledby="tab-list">
+        <div class="balance-card">
+          <p class="balance-label">本月结余</p>
+          <strong class="balance-value" id="balance">¥0.00</strong>
+          <div class="balance-meta">
+            <span>收入 <b id="income">¥0.00</b></span>
+            <span>支出 <b id="expense">¥0.00</b></span>
+          </div>
+          <span class="balance-glow" aria-hidden="true"></span>
+        </div>
+
+        <div class="section-head">
+          <h2>本月明细</h2>
+          <span class="count" id="count">0 笔</span>
+        </div>
+        <div class="filters" role="group" aria-label="筛选明细">
+          <button class="filter active" type="button" data-filter="all">全部</button>
+          <button class="filter" type="button" data-filter="expense">支出</button>
+          <button class="filter" type="button" data-filter="income">收入</button>
+        </div>
+
+        <div class="tx-list" id="tx-list"></div>
+        <div class="empty hidden" id="empty">
+          <div class="empty-icon" aria-hidden="true">✦</div>
+          <h3>这个月还很安静</h3>
+          <p>记下第一笔，让每一笔花费都有迹可循。</p>
+          <button class="btn primary" type="button" id="btn-empty-add">记一笔</button>
+          <button class="btn ghost" type="button" id="btn-seed">载入示例数据</button>
+        </div>
+      </section>
+
+      <section class="view" id="view-stats" aria-labelledby="tab-stats">
+        <div class="section-head">
+          <h2>分类统计</h2>
+          <span class="count" id="stats-month">本月</span>
+        </div>
+        <div class="stat-card">
+          <p class="stat-title">本月支出</p>
+          <strong class="stat-total" id="stats-total">¥0.00</strong>
+          <p class="stat-note" id="stats-note">还没有支出记录</p>
+          <div class="bars" id="bars"></div>
+        </div>
+        <div class="insight" id="insight">记账不是为了限制自己，而是看清钱去了哪里。</div>
+      </section>
+
+      <section class="view" id="view-settings" aria-labelledby="tab-settings">
+        <div class="section-head">
+          <h2>设置</h2>
+        </div>
+        <div class="settings-card">
+          <div class="setting-row">
+            <div>
+              <b>数据只在这台手机上</b>
+              <p>使用 localStorage 保存，不上传服务器。清除浏览器数据会丢失记录。</p>
+            </div>
+          </div>
+          <button class="btn secondary" type="button" id="btn-export">复制备份 JSON</button>
+          <button class="btn secondary" type="button" id="btn-sample">载入示例数据</button>
+          <button class="btn danger" type="button" id="btn-clear">清空所有记录</button>
+        </div>
+        <div class="about">
+          <p><b>微光记账</b> v1.0.0</p>
+          <p>由 1503Dev 开发组出品 · ChxHx 1.1.2 示例</p>
+          <p>可离线使用 · 可打包为 Android APK</p>
+        </div>
+      </section>
+    </main>
+
+    <nav class="tabbar" aria-label="主导航">
+      <button class="tab active" type="button" data-view="list" id="tab-list">
+        <span aria-hidden="true">▤</span><span>明细</span>
+      </button>
+      <button class="tab" type="button" data-view="stats" id="tab-stats">
+        <span aria-hidden="true">▥</span><span>统计</span>
+      </button>
+      <button class="tab" type="button" data-view="settings" id="tab-settings">
+        <span aria-hidden="true">⚙</span><span>设置</span>
+      </button>
+    </nav>
+  </div>
+
+  <div class="sheet-backdrop hidden" id="sheet-backdrop"></div>
+  <section class="sheet hidden" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <h2 id="sheet-title">记一笔</h2>
+      <button class="icon-btn subtle" type="button" id="btn-close" aria-label="关闭">×</button>
+    </div>
+    <form id="tx-form">
+      <div class="segmented" role="group" aria-label="收支类型">
+        <button class="segment active" type="button" data-type="expense">支出</button>
+        <button class="segment" type="button" data-type="income">收入</button>
+      </div>
+      <label class="field">
+        <span>金额</span>
+        <div class="amount-wrap">
+          <span>¥</span>
+          <input id="amount" name="amount" type="number" inputmode="decimal" step="0.01" min="0.01" placeholder="0.00" required autocomplete="off">
+        </div>
+      </label>
+      <div class="field-row">
+        <label class="field">
+          <span>分类</span>
+          <select id="category" name="category"></select>
+        </label>
+        <label class="field">
+          <span>日期</span>
+          <input id="date" name="date" type="date" required>
+        </label>
+      </div>
+      <label class="field">
+        <span>备注 <em>可选</em></span>
+        <input id="note" name="note" type="text" maxlength="40" placeholder="例如：楼下面馆" autocomplete="off">
+      </label>
+      <button class="btn primary wide" type="submit" id="btn-save">保存</button>
+    </form>
+  </section>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <textarea id="export-box" class="visually-hidden" readonly aria-hidden="true"></textarea>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

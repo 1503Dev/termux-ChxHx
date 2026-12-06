@@ -1,0 +1,909 @@
+"""chxhx 命令行入口。"""
+
+import argparse
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+from . import APP_NAME, AUTHOR, TAGLINE, VERSION_DISPLAY, __version__, appcli
+from .agent import run_agent
+from .apk import build_apk
+from .config import Config, find_project, load_app_meta, load_config, save_config
+from .errors import AgentError, ApiError, BuildError, ChxhxError, ConfigError, MaterialError, RequirementError
+from .material import load_materials
+from .project import find_project_root, git_summary, project_context
+from .requirements import RequirementManager
+from .server import serve
+from .sessions import latest_session, list_sessions, load_session, new_session, save_session
+from .storage import (
+    allowed_workspace_roots,
+    app_dir,
+    cache_dir,
+    config_path,
+    ensure_allowed_workspace,
+    ensure_layout,
+    home,
+    keystore_path,
+    logs_dir,
+    materials_dir,
+    projects_dir,
+    sessions_dir,
+    workspace_dir,
+)
+from .tools import TOOL_SCHEMAS, ToolContext, tool_git_diff, tool_run_command, tool_run_tests
+from .ui import Console, ensure_utf8_stdio
+from .utils import human_bytes, human_duration, slugify, truncate
+from .validator import validate_project
+
+
+HELP = {
+    "chat": (
+        "chxhx chat [项目] [--workspace DIR] [--resume ID] [--new]",
+        "进入交互式编程会话。Agent 可以读写文件、运行命令、测试、Git；适合边聊边改。",
+        [
+            "chxhx chat",
+            "chxhx chat demo-ledger",
+            "chxhx chat --workspace ~/code/myapp",
+            "chxhx chat --resume s-20261205-...",
+        ],
+    ),
+    "do": (
+        "chxhx do \"任务\" [--workspace DIR] [--max-steps N] [--no-verify] [--yes]",
+        "一次性自主编码任务：侦察、修改、测试，最后提交摘要。",
+        [
+            "chxhx do \"修复登录接口的 500 错误，并补一个回归测试\"",
+            "chxhx do \"把项目从 requests 迁移到 httpx\" --workspace ~/code/api",
+        ],
+    ),
+    "ask": (
+        "chxhx ask \"问题\" [--workspace DIR]",
+        "只读问答：解释代码、定位问题、给方案，不修改文件。",
+        ["chxhx ask \"这个项目的鉴权流程是怎么走的？\""],
+    ),
+    "review": (
+        "chxhx review [--workspace DIR] [--diff]",
+        "只读代码审查，按严重程度输出问题与建议。",
+        ["chxhx review", "chxhx review --diff"],
+    ),
+    "fix": (
+        "chxhx fix [任务] [--workspace DIR]",
+        "运行测试并修复失败；不写任务时默认修复当前测试。",
+        ["chxhx fix", "chxhx fix \"让 tests/test_api.py 全部通过\""],
+    ),
+    "test": (
+        "chxhx test [--workspace DIR]",
+        "自动检测并运行项目测试，不调用 DeepSeek。",
+        ["chxhx test"],
+    ),
+    "run": (
+        "chxhx run \"命令\" [--workspace DIR] [--timeout 120]",
+        "在工作区直接运行命令，不调用 DeepSeek；危险操作仍会请求确认。",
+        ["chxhx run \"pytest -q\"", "chxhx run \"git status\""],
+    ),
+    "materials": (
+        "chxhx materials [list|add|remove|clear] [文件...] [--json]",
+        "管理发送给 DeepSeek 的素材：文本、DOC/DOCX、PPTX、XLSX、PDF、图片。",
+        [
+            "chxhx materials list",
+            "chxhx materials add ~/docs/需求.docx ~/docs/logo.png",
+            "chxhx materials remove 需求.docx",
+        ],
+    ),
+    "sessions": (
+        "chxhx sessions [list|show ID|latest]",
+        "查看/恢复历史会话。chat --resume ID 继续。",
+        ["chxhx sessions list", "chxhx sessions show s-20261205-..."],
+    ),
+    "init": (
+        "chxhx init [目录] [--git]",
+        "创建/打开一个工作区；可选初始化 Git。",
+        ["chxhx init ~/code/newproject --git"],
+    ),
+    "config": (
+        "chxhx config [--api-key KEY] [--model M] [--base-url URL] [--show]",
+        "查看或修改 chxhx 配置（API Key 会脱敏显示）。",
+        ["chxhx config --show", "chxhx config --model deepseek-flash"],
+    ),
+    "doctor": (
+        "chxhx doctor [--fix]",
+        "检查存储、API、Git、测试工具、PDF/Office 素材工具；--fix 会按需询问安装。",
+        ["chxhx doctor", "chxhx doctor --fix"],
+    ),
+    "paths": ("chxhx paths", "显示 chxhx 的配置、工作区、素材、日志、会话目录。", ["chxhx paths"]),
+    "tools": ("chxhx tools", "列出 Agent 可用的全部工具。", ["chxhx tools"]),
+    "help": ("chxhx help [命令]", "显示总览或某个命令的详细用法、示例。", ["chxhx help do"]),
+    "setup": ("chxhx setup [--api-key KEY] [--no-test]", "配置 DeepSeek API Key、模型和 Base URL。", ["chxhx setup"]),
+    "version": ("chxhx version", "显示版本和开发组。", ["chxhx version"]),
+}
+
+HELP.update({
+    "new": (
+        "chxhx new \"应用想法\" [--name 名称] [--target web|python] [--apk] [--open]",
+        "用 Agent 从零制作一个应用：生成 HTML/CSS/JS/PWA，校验后可选打包 APK。",
+        ["chxhx new \"一个离线记账应用，支持分类和月度统计\"",
+         "chxhx new \"番茄钟\" --target web --apk --open"],
+    ),
+    "improve": (
+        "chxhx improve 项目 \"修改需求\" [--apk] [--open]",
+        "在已有应用上继续迭代；finish 前会跑应用校验器。",
+        ["chxhx improve demo-ledger \"增加深色模式\""],
+    ),
+    "demo": (
+        "chxhx demo [--apk] [--open]",
+        "生成内置演示应用，不调用 API；用于 30 秒体验和验证 APK 工具链。",
+        ["chxhx demo", "chxhx demo --apk"],
+    ),
+    "validate": ("chxhx validate [项目]", "校验 Web/Python 应用结构、引用和离线兼容性。", ["chxhx validate"]),
+    "serve": ("chxhx serve [项目] [--port 8080] [--host 0.0.0.0]", "启动本地预览服务器。", ["chxhx serve demo-ledger"]),
+    "apk": ("chxhx apk [项目]", "把 Web 项目打包成离线 WebView APK。", ["chxhx apk demo-ledger"]),
+    "setup-apk": ("chxhx setup-apk [--yes]", "安装 Termux APK 工具链（aapt2/javac/dx/apksigner/android.jar）。", ["chxhx setup-apk"]),
+    "install": ("chxhx install [项目]", "构建并打开系统安装器。", ["chxhx install demo-ledger"]),
+    "export": ("chxhx export [项目] [--output 文件]", "导出项目源码 zip。", ["chxhx export demo-ledger"]),
+    "list": ("chxhx list [--all]", "列出应用项目。", ["chxhx list"]),
+    "material": ("chxhx material [--json]", "兼容旧 AppForge 命令，查看 material 资料。", ["chxhx material"]),
+})
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="chxhx",
+        description=TAGLINE + " — 在 Termux 上完成真实编程工作",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="使用 `chxhx help <命令>` 查看详细用法；不带参数运行 `chxhx` 显示命令总览。",
+    )
+    parser.add_argument("--version", action="version", version="%(prog)s " + VERSION_DISPLAY)
+    parser.add_argument("--no-color", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
+    sub = parser.add_subparsers(dest="command", metavar="命令")
+
+    p = sub.add_parser("setup", help="配置 DeepSeek API")
+    p.add_argument("--api-key")
+    p.add_argument("--base-url")
+    p.add_argument("--model")
+    p.add_argument("--thinking", action="store_true")
+    p.add_argument("--no-test", action="store_true")
+
+    p = sub.add_parser("config", help="查看/修改配置")
+    p.add_argument("--api-key")
+    p.add_argument("--clear-key", action="store_true")
+    p.add_argument("--base-url")
+    p.add_argument("--model")
+    p.add_argument("--max-steps", type=int)
+    p.add_argument("--thinking", dest="thinking", action="store_true", default=None)
+    p.add_argument("--no-thinking", dest="thinking", action="store_false")
+    p.add_argument("--auto-verify", dest="auto_verify", action="store_true", default=None)
+    p.add_argument("--no-auto-verify", dest="auto_verify", action="store_false")
+    p.add_argument("--show", action="store_true")
+    p.add_argument("--projects-dir")
+    p.add_argument("--android-jar")
+    p.add_argument("--auto-apk", dest="auto_apk", action="store_true", default=None)
+    p.add_argument("--no-auto-apk", dest="auto_apk", action="store_false")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--path", action="store_true")
+
+    p = sub.add_parser("chat", help="交互式编程会话")
+    p.add_argument("project", nargs="?", default=".", help="项目目录（兼容 AppForge 用法）")
+    p.add_argument("--workspace", default=".")
+    p.add_argument("--resume", help="恢复会话 ID")
+    p.add_argument("--new", action="store_true", help="强制新会话")
+    p.add_argument("--max-steps", type=int)
+    p.add_argument("--model")
+    p.add_argument("--think", action="store_true")
+    p.add_argument("--yes", action="store_true")
+
+    p = sub.add_parser("do", help="一次性自主编码任务")
+    p.add_argument("task", nargs="+")
+    p.add_argument("--workspace", default=".")
+    p.add_argument("--max-steps", type=int)
+    p.add_argument("--model")
+    p.add_argument("--think", action="store_true")
+    p.add_argument("--no-verify", action="store_true")
+    p.add_argument("--yes", action="store_true")
+
+    p = sub.add_parser("ask", help="只读问答")
+    p.add_argument("question", nargs="+")
+    p.add_argument("--workspace", default=".")
+    p.add_argument("--max-steps", type=int)
+
+    p = sub.add_parser("review", help="只读代码审查")
+    p.add_argument("--workspace", default=".")
+    p.add_argument("--diff", action="store_true", help="重点审查当前 Git diff")
+
+    p = sub.add_parser("fix", help="运行测试并修复")
+    p.add_argument("task", nargs="*")
+    p.add_argument("--workspace", default=".")
+    p.add_argument("--max-steps", type=int)
+    p.add_argument("--yes", action="store_true")
+
+    p = sub.add_parser("test", help="运行项目测试（不调用 API）")
+    p.add_argument("--workspace", default=".")
+    p.add_argument("--timeout", type=int, default=300)
+
+    p = sub.add_parser("run", help="直接运行命令（不调用 API）")
+    p.add_argument("shell_command", nargs="+")
+    p.add_argument("--workspace", default=".")
+    p.add_argument("--timeout", type=int, default=120)
+    p.add_argument("--yes", action="store_true")
+
+    p = sub.add_parser("materials", help="管理素材")
+    p.add_argument("action", nargs="?", default="list", choices=["list", "add", "remove", "clear"])
+    p.add_argument("files", nargs="*")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("sessions", help="查看/恢复会话")
+    p.add_argument("action", nargs="?", default="list", choices=["list", "show", "latest"])
+    p.add_argument("session_id", nargs="?")
+
+    p = sub.add_parser("init", help="创建/打开工作区")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--git", action="store_true")
+
+    p = sub.add_parser("doctor", help="环境诊断")
+    p.add_argument("--fix", action="store_true")
+
+    sub.add_parser("paths", help="显示存储目录")
+    sub.add_parser("tools", help="列出 Agent 工具")
+    p = sub.add_parser("help", help="显示帮助")
+    p.add_argument("name", nargs="?")
+    sub.add_parser("version", help="显示版本")
+    appcli.register(sub)
+    return parser
+
+
+def print_help(console, name=None):
+    if name:
+        item = HELP.get(name)
+        if not item:
+            console.error("未知命令：%s" % name)
+            console.detail("可用：%s" % ", ".join(sorted(HELP)))
+            return 1
+        usage, description, examples = item
+        console.section("chxhx help · %s" % name)
+        console.detail("用法：%s" % usage, indent=2)
+        console.print("")
+        console.detail(description, indent=2)
+        console.print("")
+        console.detail("示例：", indent=2)
+        for example in examples:
+            console.detail(example, indent=4)
+        return 0
+    console.banner()
+    console.print("")
+    console.section("常用工作流")
+    for line in (
+        "chxhx demo                30 秒体验内置应用（不调 API）",
+        "chxhx new \"应用想法\"      从零制作一个离线应用",
+        "chxhx serve 项目           本机预览",
+        "chxhx apk 项目             打包 Android APK",
+        "chxhx chat                 进入交互式编程会话",
+        "chxhx do \"任务\"           一次性完成编码任务",
+        "chxhx materials list       查看会发给模型的素材",
+        "chxhx doctor --fix         检查并安装缺失环境",
+        "chxhx help <命令>          查看详细用法",
+    ):
+        console.detail(line, indent=2)
+    console.section("命令")
+    for key in sorted(HELP):
+        usage, description, _ = HELP[key]
+        console.detail("%-12s %s" % (key, description), indent=2)
+    console.print("")
+    console.detail("所有命令都支持 --help；help+指令名会输出更完整的使用指南。", indent=2)
+    return 0
+
+
+def _workspace(value):
+    if value in (None, "", "."):
+        return workspace_dir().resolve()
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = workspace_dir() / path
+    return path.resolve()
+
+
+def _config_for_args(args):
+    cfg = load_config()
+    if getattr(args, "model", None):
+        cfg.model = args.model
+    if getattr(args, "max_steps", None):
+        cfg.max_steps = max(5, min(400, args.max_steps))
+    if getattr(args, "think", False):
+        cfg.thinking = True
+    if getattr(args, "no_verify", False):
+        cfg.auto_verify = False
+    if getattr(args, "no_shell", False):
+        cfg.allow_shell = False
+    if getattr(args, "android_jar", None):
+        cfg.android_jar = str(Path(args.android_jar).expanduser())
+    if getattr(args, "projects_dir", None):
+        cfg.projects_dir = str(Path(args.projects_dir).expanduser())
+    return cfg
+
+
+def ensure_api_key(cfg, req, console):
+    if cfg.api_key:
+        return cfg
+    console.warn("尚未配置 DeepSeek API Key。")
+    if not req.confirm("现在配置 API Key？", default=True):
+        raise ConfigError("没有 API Key，无法调用 DeepSeek。运行 `chxhx setup`。")
+    key = console.ask_secret("API Key")
+    if not key:
+        raise ConfigError("API Key 不能为空。")
+    cfg.api_key = key
+    cfg.base_url = console.ask("Base URL", default=cfg.base_url)
+    cfg.model = console.ask("模型", default=cfg.model)
+    save_config(cfg)
+    console.ok("配置已保存：%s" % config_path())
+    return cfg
+
+
+def _print_agent_result(console, result):
+    console.section("结果")
+    if result.summary:
+        console.detail(result.summary, indent=2)
+    console.print("")
+    console.detail("模式：%s · 步数：%d · 耗时：%s · Token：%s" % (
+        result.mode, result.steps, human_duration(result.elapsed), result.usage.get("total_tokens", 0)
+    ), indent=2)
+    if result.material_summary:
+        console.detail("素材：%s" % result.material_summary, indent=2)
+    if result.tests:
+        console.detail("测试：%s" % result.tests.get("command", ""), indent=2)
+    if getattr(result, "files_written", 0):
+        console.detail("写入文件：%d 个" % result.files_written, indent=2)
+    if getattr(result, "validation", None) is not None and result.validation is not None:
+        console.detail("应用校验：%s（%d 错误 / %d 警告）" % (
+            "通过" if result.validation.ok else "未通过",
+            len(result.validation.errors), len(result.validation.warnings),
+        ), indent=2)
+    if result.session_id:
+        console.detail("会话：%s" % result.session_id, indent=2)
+    if result.log_path:
+        console.detail("日志：%s" % result.log_path, indent=2)
+    if not result.ok and result.error:
+        console.error(result.error)
+
+
+def cmd_setup(args, cfg, console):
+    console.section("配置 DeepSeek")
+    console.detail("API Key 只保存在本机 config.json（权限 600）。", indent=2)
+    key = args.api_key or cfg.api_key
+    if args.api_key is None:
+        key = console.ask_secret("API Key", default=cfg.api_key)
+    if not key:
+        console.error("API Key 不能为空。")
+        return 1
+    cfg.api_key = key
+    cfg.base_url = args.base_url or console.ask("Base URL", default=cfg.base_url)
+    cfg.model = args.model or console.ask("模型", default=cfg.model)
+    if args.thinking:
+        cfg.thinking = True
+    elif sys.stdin.isatty():
+        cfg.thinking = console.confirm("开启思考模式？更慢但更适合复杂任务", default=cfg.thinking)
+    save_config(cfg)
+    console.ok("配置已保存：%s" % config_path())
+    if not args.no_test:
+        from .api import DeepSeekClient
+        ok, message = DeepSeekClient(cfg.api_key, cfg.base_url, cfg.model, timeout=20).check_connection()
+        console.ok(message) if ok else console.error(message)
+    return 0
+
+
+def cmd_config(args, cfg, console):
+    changed = False
+    if args.clear_key:
+        cfg.api_key = ""
+        changed = True
+    if args.api_key is not None:
+        cfg.api_key = args.api_key.strip()
+        changed = True
+    if args.base_url:
+        cfg.base_url = args.base_url.strip()
+        changed = True
+    if args.model:
+        cfg.model = args.model.strip()
+        changed = True
+    if args.max_steps:
+        cfg.max_steps = max(5, min(400, args.max_steps))
+        changed = True
+    if args.thinking is not None:
+        cfg.thinking = args.thinking
+        changed = True
+    if args.auto_verify is not None:
+        cfg.auto_verify = args.auto_verify
+        changed = True
+    if args.projects_dir is not None:
+        cfg.projects_dir = str(Path(args.projects_dir).expanduser())
+        changed = True
+    if args.android_jar is not None:
+        cfg.android_jar = str(Path(args.android_jar).expanduser())
+        changed = True
+    if args.auto_apk is not None:
+        cfg.auto_apk = args.auto_apk
+        changed = True
+    if changed:
+        save_config(cfg)
+        console.ok("配置已更新：%s" % config_path())
+    data = cfg.to_dict()
+    data["api_key"] = cfg.masked_key()
+    data["config_path"] = str(config_path())
+    if args.path:
+        console.print(str(config_path()))
+        return 0
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    console.section("chxhx 配置")
+    console.detail(json.dumps(data, ensure_ascii=False, indent=2), indent=2)
+    return 0
+
+
+def cmd_paths(args, cfg, console):
+    console.section("ChxHx 存储目录")
+    for label, path in (
+        ("根目录", home()), ("程序", app_dir()), ("配置", config_path()),
+        ("工作区", workspace_dir()), ("当前目录", Path.cwd()),
+        ("应用项目", projects_dir()), ("素材", materials_dir()),
+        ("日志", logs_dir()), ("会话", sessions_dir()), ("缓存", cache_dir()),
+        ("调试签名", keystore_path()),
+    ):
+        console.detail("%-8s %s" % (label, path), indent=2)
+    return 0
+
+
+def cmd_tools(args, cfg, console):
+    console.section("Agent 工具")
+    for item in TOOL_SCHEMAS:
+        console.detail("%-14s %s" % (item["function"]["name"], item["function"].get("description", "")), indent=2)
+    return 0
+
+
+def cmd_materials(args, cfg, console, req):
+    if args.action == "add":
+        if not args.files:
+            console.error("请提供要添加的文件。")
+            return 1
+        target_dir = materials_dir()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for value in args.files:
+            src = Path(value).expanduser().resolve()
+            if not src.exists():
+                console.error("文件不存在：%s" % value)
+                continue
+            dest = target_dir / src.name
+            if src.is_dir():
+                if dest.exists():
+                    console.error("目标已存在：%s" % dest)
+                    continue
+                shutil.copytree(str(src), str(dest))
+            else:
+                shutil.copy2(str(src), str(dest))
+            console.ok("已加入素材：%s" % dest)
+        return 0
+    if args.action == "remove":
+        if not args.files:
+            console.error("请提供素材名。")
+            return 1
+        for name in args.files:
+            target = (materials_dir() / name).resolve()
+            if not str(target).startswith(str(materials_dir().resolve())):
+                console.error("非法路径：%s" % name)
+                continue
+            if target.is_dir():
+                shutil.rmtree(str(target))
+            elif target.exists():
+                target.unlink()
+            else:
+                console.error("不存在：%s" % name)
+        return 0
+    if args.action == "clear":
+        if not req.confirm("清空 materials 中所有素材？", default=False):
+            return 0
+        if materials_dir().exists():
+            for child in materials_dir().iterdir():
+                if child.is_dir():
+                    shutil.rmtree(str(child))
+                else:
+                    child.unlink()
+        console.ok("materials 已清空。")
+        return 0
+    try:
+        bundle = load_materials(ensure_tool=req.ensure_command)
+    except MaterialError as exc:
+        console.error(str(exc))
+        return 1
+    if args.json:
+        print(json.dumps(bundle.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+    console.section("materials")
+    console.detail("目录：%s" % bundle.directory, indent=2)
+    console.detail(bundle.summary(), indent=2)
+    for name in bundle.files:
+        console.print("  - %s" % name)
+    for item in bundle.skipped:
+        console.warn(item)
+    for item in bundle.warnings:
+        console.warn(item)
+    return 0
+
+
+def cmd_sessions(args, cfg, console):
+    if args.action == "latest":
+        session = latest_session()
+        if not session:
+            console.info("没有历史会话。")
+            return 0
+        console.print(json.dumps(session.to_dict(), ensure_ascii=False, indent=2)[:12000])
+        return 0
+    if args.action == "show" and args.session_id:
+        session = load_session(args.session_id)
+        if not session:
+            console.error("找不到会话：%s" % args.session_id)
+            return 1
+        console.print(json.dumps(session.to_dict(), ensure_ascii=False, indent=2)[:20000])
+        return 0
+    rows = list_sessions()
+    if not rows:
+        console.info("没有会话。运行 chxhx 或 chxhx do 开始。")
+        return 0
+    console.section("会话")
+    for row in rows:
+        console.detail("%-28s %-6s %s" % (row["id"], row["mode"], row["title"]), indent=2)
+    return 0
+
+
+def cmd_doctor(args, cfg, console, req):
+    ok = True
+    console.section("chxhx 环境")
+    console.detail("版本：%s · %s" % (__version__, AUTHOR), indent=2)
+    console.detail("Python：%s" % sys.version.split()[0], indent=2)
+    console.detail("存储根：%s" % home(), indent=2)
+    try:
+        ensure_layout()
+        console.ok("存储目录可写")
+    except Exception as exc:
+        console.error(str(exc))
+        ok = False
+    console.detail("配置：%s" % config_path(), indent=2)
+    console.detail("API Key：%s" % cfg.masked_key(), indent=2)
+    if not cfg.api_key:
+        console.warn("未配置 API Key；运行 chxhx setup。")
+    for command, package, reason in (
+        ("git", "git", "Git 操作"), ("pdftotext", "poppler", "PDF 素材"),
+        ("node", "nodejs", "Node.js 项目"), ("pytest", "python-pytest", "pytest"),
+    ):
+        found = shutil.which(command)
+        if found:
+            console.detail("✓ %-10s %s" % (command, found), indent=2)
+        else:
+            console.detail("✗ %-10s 未安装（%s）" % (command, reason), indent=2)
+            if args.fix:
+                try:
+                    req.ensure_command(command, package, reason, prompt=True)
+                except RequirementError as exc:
+                    console.warn(str(exc))
+    apk_missing = [name for name in ("aapt2", "dx", "apksigner") if not shutil.which(name)]
+    if apk_missing:
+        console.detail("APK 工具链缺少：%s；运行 chxhx setup-apk" % ", ".join(apk_missing), indent=2)
+    else:
+        console.detail("✓ APK 工具链就绪", indent=2)
+    try:
+        bundle = load_materials()
+        console.detail("素材：%s" % bundle.summary(), indent=2)
+    except Exception as exc:
+        console.warn("素材检查失败：%s" % exc)
+    console.print("")
+    if ok:
+        console.ok("环境检查完成。")
+    else:
+        console.error("存在需要处理的问题。")
+    return 0 if ok else 1
+
+
+def cmd_init(args, cfg, console, req):
+    path = ensure_allowed_workspace(_workspace(args.path))
+    path.mkdir(parents=True, exist_ok=True)
+    console.ok("工作区：%s" % path)
+    if args.git:
+        try:
+            req.ensure_git()
+        except RequirementError as exc:
+            console.warn(str(exc))
+            return 1
+        code = subprocess_run(["git", "init"], path)
+        console.ok("git init 完成") if code == 0 else console.warn("git init 失败")
+    return 0
+
+
+def subprocess_run(args, cwd):
+    import subprocess
+    try:
+        return subprocess.run(args, cwd=str(cwd), timeout=60).returncode
+    except (OSError, Exception):
+        return 1
+
+
+def cmd_run(args, cfg, console, req):
+    workspace = _workspace(args.workspace)
+    ctx = ToolContext(workspace=workspace, config=cfg, console=console,
+                      assume_yes=args.yes, confirm=console.confirm)
+    result = tool_run_command(ctx, {"command": " ".join(args.shell_command), "timeout": args.timeout})
+    console.print(result)
+    return 0 if "退出码：0" in result else 1
+
+
+def cmd_test(args, cfg, console, req):
+    workspace = _workspace(args.workspace)
+    req.ensure_for_workspace(workspace)
+    ctx = ToolContext(workspace=workspace, config=cfg, console=console,
+                      assume_yes=True, confirm=console.confirm)
+    result = tool_run_tests(ctx, {"timeout": args.timeout})
+    console.print(result)
+    return 0 if "退出码：0" in result else 1
+
+
+def _run_task(args, cfg, console, req, mode, task, read_only=False, session=None, max_steps=None):
+    workspace = ensure_allowed_workspace(_workspace(args.workspace))
+    workspace.mkdir(parents=True, exist_ok=True)
+    cfg = _config_for_args(args)
+    ensure_api_key(cfg, req, console)
+    if session is None:
+        session = new_session(workspace, mode, title=task[:60] or "chxhx 会话")
+    try:
+        result = run_agent(
+            workspace, task, cfg, mode=mode, console=console,
+            history=session.messages if session.messages else None,
+            max_steps=max_steps or cfg.max_steps,
+            read_only=read_only, assume_yes=getattr(args, "yes", False),
+            requirements=req, session=session,
+            allowed_roots=allowed_workspace_roots(),
+        )
+    except (AgentError, ApiError) as exc:
+        console.error(str(exc))
+        return 1, None
+    _print_agent_result(console, result)
+    return (0 if result.ok else 1), result
+
+
+def cmd_do(args, cfg, console, req):
+    task = " ".join(args.task).strip()
+    code, _ = _run_task(args, cfg, console, req, "code", task)
+    return code
+
+
+def cmd_ask(args, cfg, console, req):
+    task = " ".join(args.question).strip()
+    workspace = ensure_allowed_workspace(_workspace(args.workspace))
+    cfg = _config_for_args(args)
+    ensure_api_key(cfg, req, console)
+    session = new_session(workspace, "ask", title=task[:60] or "chxhx 问答")
+    try:
+        result = run_agent(
+            workspace, "请回答：" + task, cfg, mode="ask", console=console,
+            history=None, max_steps=cfg.max_steps, read_only=True,
+            assume_yes=True, requirements=req, session=session,
+            allowed_roots=allowed_workspace_roots(),
+        )
+    except (AgentError, ApiError) as exc:
+        console.error(str(exc))
+        return 1
+    console.section("回答")
+    console.detail(result.summary or "（没有回答）", indent=2)
+    return 0 if result.ok else 1
+
+
+def cmd_review(args, cfg, console, req):
+    workspace = ensure_allowed_workspace(_workspace(args.workspace))
+    cfg = _config_for_args(args)
+    ensure_api_key(cfg, req, console)
+    task = "请审查当前工作区的代码"
+    if args.diff:
+        task += "，重点审查 Git diff"
+    task += "。只读，不要修改文件；按严重程度输出问题和建议。"
+    session = new_session(workspace, "review", title="代码审查")
+    try:
+        result = run_agent(
+            workspace, task, cfg, mode="review", console=console, history=None,
+            max_steps=cfg.max_steps, read_only=True, assume_yes=True,
+            requirements=req, session=session,
+            allowed_roots=allowed_workspace_roots(),
+        )
+    except (AgentError, ApiError) as exc:
+        console.error(str(exc))
+        return 1
+    console.section("审查结果")
+    console.detail(result.summary or "（无结果）", indent=2)
+    return 0 if result.ok else 1
+
+
+def cmd_fix(args, cfg, console, req):
+    task = " ".join(args.task).strip() or "运行项目测试，定位并修复失败；保持现有行为，补必要的回归测试。"
+    code, _ = _run_task(args, cfg, console, req, "code", task)
+    return code
+
+
+def cmd_chat(args, cfg, console, req):
+    if getattr(args, "project", ".") not in (".", ""):
+        args.workspace = str(find_project(args.project, projects_dir=cfg.projects_path()))
+    workspace = ensure_allowed_workspace(_workspace(args.workspace))
+    workspace.mkdir(parents=True, exist_ok=True)
+    cfg = _config_for_args(args)
+    ensure_api_key(cfg, req, console)
+    mode = "app" if (workspace / "app.json").exists() else "code"
+    session = None if args.new else (load_session(args.resume) if args.resume else latest_session())
+    if session and Path(session.workspace) != workspace:
+        session = None
+    if not session:
+        session = new_session(workspace, mode, title="ChxHx 会话")
+    console.section("ChxHx Chat")
+    console.detail("工作区：%s" % workspace, indent=2)
+    console.detail("模式：%s" % ("应用制作" if mode == "app" else "通用编程"), indent=2)
+    console.detail("会话：%s" % session.id, indent=2)
+    console.detail("命令：/exit /help /run <cmd> /test /diff /materials /validate /apk /serve /clear", indent=2)
+    while True:
+        try:
+            text = input("\n你> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n再见。")
+            return 0
+        if not text:
+            continue
+        if text in ("/exit", "/quit", "exit", "quit"):
+            return 0
+        if text == "/help":
+            console.detail("直接输入需求让 Agent 修改；/run /test /diff /materials /validate /apk /serve /clear /exit", indent=2)
+            continue
+        if text == "/clear":
+            session = new_session(workspace, mode, title="ChxHx 会话")
+            console.ok("已新建会话：%s" % session.id)
+            continue
+        if text == "/validate":
+            report = validate_project(workspace)
+            console.print(report.text(include_checks=True))
+            continue
+        if text == "/apk":
+            try:
+                result = build_apk(workspace, cfg, console)
+                console.ok("APK：%s" % result.path)
+            except BuildError as exc:
+                console.error(str(exc))
+            continue
+        if text == "/serve":
+            serve(workspace, console=console, open_browser=True)
+            continue
+        if text.startswith("/run "):
+            ctx = ToolContext(workspace=workspace, config=cfg, console=console,
+                              assume_yes=True, confirm=console.confirm,
+                              allowed_roots=allowed_workspace_roots())
+            console.print(tool_run_command(ctx, {"command": text[5:].strip(), "timeout": 300}))
+            continue
+        if text == "/test":
+            ctx = ToolContext(workspace=workspace, config=cfg, console=console,
+                              assume_yes=True, confirm=console.confirm,
+                              allowed_roots=allowed_workspace_roots())
+            console.print(tool_run_tests(ctx, {}))
+            continue
+        if text == "/diff":
+            ctx = ToolContext(workspace=workspace, config=cfg, console=console,
+                              assume_yes=True, confirm=console.confirm,
+                              allowed_roots=allowed_workspace_roots())
+            console.print(tool_git_diff(ctx, {}))
+            continue
+        if text == "/materials":
+            try:
+                bundle = load_materials()
+                console.detail(bundle.summary(), indent=2)
+            except Exception as exc:
+                console.error(str(exc))
+            continue
+        try:
+            result = run_agent(
+                workspace, text, cfg, mode=mode, console=console,
+                history=session.messages if session.messages else None,
+                max_steps=cfg.max_steps, assume_yes=args.yes,
+                requirements=req, session=session,
+                allowed_roots=allowed_workspace_roots(),
+            )
+        except (AgentError, ApiError) as exc:
+            console.error(str(exc))
+            continue
+        session = load_session(result.session_id) or session
+        _print_agent_result(console, result)
+
+
+def main(argv=None):
+    ensure_utf8_stdio()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    console = Console(color=False if args.no_color else None, verbose=args.verbose)
+    if not args.command:
+        return print_help(console)
+    if args.command == "help":
+        return print_help(console, getattr(args, "name", None))
+    if args.command == "version":
+        console.print("%s %s" % (APP_NAME, VERSION_DISPLAY))
+        console.print("开发组：%s" % AUTHOR)
+        console.print("Python %s · %s" % (sys.version.split()[0], sys.platform))
+        return 0
+    if args.command == "tools":
+        return cmd_tools(args, None, console)
+    if args.command == "paths":
+        try:
+            ensure_layout()
+        except ChxhxError as exc:
+            console.error(str(exc))
+            return 2
+        return cmd_paths(args, None, console)
+
+    req = RequirementManager(console, assume_yes=getattr(args, "yes", False))
+    try:
+        req.ensure_storage()
+        cfg = _config_for_args(args)
+    except (ChxhxError, ConfigError) as exc:
+        console.error(str(exc))
+        return 2
+
+    if args.command in appcli.COMMANDS:
+        try:
+            return appcli.run(args, cfg, console, req)
+        except (ChxhxError, AgentError, ApiError, BuildError) as exc:
+            console.error(str(exc))
+            return 1
+
+    handlers = {
+        "setup": cmd_setup,
+        "config": cmd_config,
+        "chat": cmd_chat,
+        "do": cmd_do,
+        "ask": cmd_ask,
+        "review": cmd_review,
+        "fix": cmd_fix,
+        "test": cmd_test,
+        "run": cmd_run,
+        "materials": cmd_materials,
+        "sessions": cmd_sessions,
+        "init": cmd_init,
+        "doctor": cmd_doctor,
+    }
+    try:
+        if args.command == "doctor":
+            return cmd_doctor(args, cfg, console, req)
+        if args.command == "materials":
+            return cmd_materials(args, cfg, console, req)
+        if args.command == "init":
+            return cmd_init(args, cfg, console, req)
+        if args.command == "run":
+            return cmd_run(args, cfg, console, req)
+        if args.command == "test":
+            return cmd_test(args, cfg, console, req)
+        handler = handlers.get(args.command)
+        if not handler:
+            parser.error("未知命令：%s" % args.command)
+        if args.command in ("setup", "config", "sessions"):
+            return handler(args, cfg, console)
+        return handler(args, cfg, console, req)
+    except KeyboardInterrupt:
+        console.print("\n已中断。")
+        return 130
+    except ApiError as exc:
+        console.error(str(exc))
+        return 1
+    except AgentError as exc:
+        console.error(str(exc))
+        return 1
+    except ChxhxError as exc:
+        console.error(str(exc))
+        return 1
+    except BrokenPipeError:
+        return 0
+    except Exception as exc:
+        console.error("未预期错误：%s: %s" % (type(exc).__name__, exc))
+        if getattr(args, "verbose", False):
+            import traceback
+            traceback.print_exc()
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
