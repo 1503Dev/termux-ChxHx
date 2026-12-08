@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chxhx-agent"
-version = "1.0.1+build2"
+version = "1.0.2"
 description = "A general coding agent framework for Android/Termux."
 readme = "README.md"
 requires-python = ">=3.8"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ChxHx 1.0.1 build2 · 1503Dev 开发组
+# ChxHx 1.0.2 · 1503Dev 开发组
 # 卸载 ChxHx。默认只删程序/启动器，保留配置、工作区、素材、日志、会话。
 grep -q $'\r' "$0" 2>/dev/null && sed -i 's/\r$//' "$0" && exec bash "$0" "$@" # crlf-guard
 set -euo pipefail

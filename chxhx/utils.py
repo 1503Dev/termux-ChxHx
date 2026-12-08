@@ -172,6 +172,20 @@ def mask_secret(secret, keep=4):
     return secret[:keep] + "…" + secret[-keep:]
 
 
+# 与 validator 保持一致：DeepSeek 风格的真实 key
+_SECRET_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
+
+
+def redact_secrets(text, secrets=()):
+    """把文本里出现的 API Key 替换成掩码，避免随工具输出发给模型。"""
+    text = str(text)
+    for secret in secrets:
+        secret = (secret or "").strip()
+        if len(secret) >= 8 and secret in text:
+            text = text.replace(secret, mask_secret(secret))
+    return _SECRET_KEY_RE.sub(lambda m: m.group(0)[:3] + "***已隐藏***", text)
+
+
 def now_iso():
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 

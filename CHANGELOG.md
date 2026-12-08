@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.0.2 2026-12-08
+
+- 新增 `chxhx balance [--json] [--timeout N]`：调用 `GET /user/balance` 查询 DeepSeek 账户余额（总余额 / 充值 / 赠送），不消耗 token；`base_url` 带 `/v1` 前缀时自动回退到主机根路径。
+- `chat` 内新增 `/balance` 快捷命令。
+- 余额接口的解析逻辑放在 `chxhx/api.py`（`parse_balance`），测试用假服务同步支持 `/user/balance`。
+- 安全修复：只读模式（`ask` / `review`）下 `run_command` 可以用 `cat` / `head` / `grep` 等命令
+  读取工作区外的文件，例如 `cat /data/data/com.termux/files/home/config.json` 会把 API Key
+  原样返回给模型。现在只读命令的每个路径参数都会做一次解析（含 `~`、`$HOME`、`..`、软链接），
+  解析结果必须落在工作区 / `apps/` 内，否则拒绝执行。
+- 只读模式逐段校验管道：`&&`、`||`、`;`、`|` 的每一段都要匹配只读白名单，
+  修掉 `echo hi | rm -rf .` 这类绕过；同时禁止命令替换 `$(...)`、反引号、`eval`、`xargs`、
+  `find -exec/-delete/-fprint`、嵌套 `sh -c`、输出重定向 `>`，以及多余的 `cd` 参数。
+- 任何模式都不允许 shell 或 `read_file` 读取 ChxHx 的 `config.json`、`debug.keystore`、
+  `sessions/`、`logs/`、`state/`、`~/.config`、`~/.ssh`、`.env`、`*.keystore` 等敏感路径；
+  `search_text` 会跳过这些文件。
+- 兜底脱敏：工具输出里出现的 API Key（配置里的 key 以及 `sk-` 形式的 key）会被替换成
+  `sk-R…cdef`，即使命令意外打印也不会发给模型。
+- 新增 6 个回归测试（`tests/test_tools.py::SecretLeakTests`）覆盖上述场景。
+
+晚安，麻枝准
+o7
+
 ## 1.0.1 (build2) — 2026-12-06
 
 - 工作区限制：Agent 文件工具只允许在 `ChxHx/workspace` 和 `ChxHx/apps` 内读写，外部 `--workspace` 会被拒绝。（之前会默认写进termux的data/data，导致非root环境下的文件管理器很难查看）

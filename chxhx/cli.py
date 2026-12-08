@@ -106,6 +106,11 @@ HELP = {
         "查看或修改 chxhx 配置（API Key 会脱敏显示）。",
         ["chxhx config --show", "chxhx config --model deepseek-flash"],
     ),
+    "balance": (
+        "chxhx balance [--json] [--timeout 20]",
+        "查询 DeepSeek 账户余额（GET /user/balance），不消耗 token。",
+        ["chxhx balance", "chxhx balance --json"],
+    ),
     "doctor": (
         "chxhx doctor [--fix]",
         "检查存储、API、Git、测试工具、PDF/Office 素材工具；--fix 会按需询问安装。",
@@ -182,6 +187,10 @@ def build_parser():
     p.add_argument("--no-auto-apk", dest="auto_apk", action="store_false")
     p.add_argument("--json", action="store_true")
     p.add_argument("--path", action="store_true")
+
+    p = sub.add_parser("balance", help="查询 DeepSeek 账户余额（不消耗 token）")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--timeout", type=int, default=20)
 
     p = sub.add_parser("chat", help="交互式编程会话")
     p.add_argument("project", nargs="?", default=".", help="项目目录（兼容 AppForge 用法）")
@@ -280,6 +289,7 @@ def print_help(console, name=None):
         "chxhx chat                 进入交互式编程会话",
         "chxhx do \"任务\"           一次性完成编码任务",
         "chxhx materials list       查看会发给模型的素材",
+        "chxhx balance              查询 DeepSeek 账户余额",
         "chxhx doctor --fix         检查并安装缺失环境",
         "chxhx help <命令>          查看详细用法",
     ):
@@ -436,6 +446,49 @@ def cmd_config(args, cfg, console):
         return 0
     console.section("chxhx 配置")
     console.detail(json.dumps(data, ensure_ascii=False, indent=2), indent=2)
+    return 0
+
+
+def _balance_client(cfg, timeout=20):
+    from .api import DeepSeekClient
+
+    return DeepSeekClient(cfg.api_key, cfg.base_url, cfg.model, timeout=max(10, int(timeout or 20)))
+
+
+def _render_balance(console, cfg, balance):
+    """把余额结果打印成人能读的样子（balance 命令和 chat /balance 共用）。"""
+    console.section("DeepSeek 余额")
+    console.detail("接口：%s/user/balance" % cfg.base_url, indent=2)
+    console.detail("账户：%s" % cfg.masked_key(), indent=2)
+    if not balance.infos:
+        console.warn("接口没有返回余额明细。")
+    for info in balance.infos:
+        console.print("")
+        console.detail("%s 余额" % (info.currency or "未知币种"), indent=2)
+        console.detail("总余额    %s" % info.display_total(), indent=4)
+        console.detail("充值余额  %s%s" % (info.symbol(), info.topped_up_balance), indent=4)
+        console.detail("赠送余额  %s%s" % (info.symbol(), info.granted_balance), indent=4)
+    console.print("")
+    if balance.is_available:
+        console.ok("账户可用。")
+    else:
+        console.warn("账户当前不可用（余额不足或已停用），调用 API 会返回 402。")
+
+
+def cmd_balance(args, cfg, console):
+    if not cfg.api_key:
+        console.error("尚未配置 DeepSeek API Key。运行 `chxhx setup` 或设置 DEEPSEEK_API_KEY。")
+        return 1
+    timeout = getattr(args, "timeout", 20) or 20
+    try:
+        balance = _balance_client(cfg, timeout).get_balance(timeout=timeout)
+    except ApiError as exc:
+        console.error(str(exc))
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(balance.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+    _render_balance(console, cfg, balance)
     return 0
 
 
@@ -740,7 +793,7 @@ def cmd_chat(args, cfg, console, req):
     console.detail("工作区：%s" % workspace, indent=2)
     console.detail("模式：%s" % ("应用制作" if mode == "app" else "通用编程"), indent=2)
     console.detail("会话：%s" % session.id, indent=2)
-    console.detail("命令：/exit /help /run <cmd> /test /diff /materials /validate /apk /serve /clear", indent=2)
+    console.detail("命令：/exit /help /run <cmd> /test /diff /materials /balance /validate /apk /serve /clear", indent=2)
     while True:
         try:
             text = input("\n你> ").strip()
@@ -752,7 +805,7 @@ def cmd_chat(args, cfg, console, req):
         if text in ("/exit", "/quit", "exit", "quit"):
             return 0
         if text == "/help":
-            console.detail("直接输入需求让 Agent 修改；/run /test /diff /materials /validate /apk /serve /clear /exit", indent=2)
+            console.detail("直接输入需求让 Agent 修改；/run /test /diff /materials /balance /validate /apk /serve /clear /exit", indent=2)
             continue
         if text == "/clear":
             session = new_session(workspace, mode, title="ChxHx 会话")
@@ -795,6 +848,13 @@ def cmd_chat(args, cfg, console, req):
                 bundle = load_materials()
                 console.detail(bundle.summary(), indent=2)
             except Exception as exc:
+                console.error(str(exc))
+            continue
+        if text == "/balance":
+            try:
+                balance = _balance_client(cfg).get_balance(timeout=20)
+                _render_balance(console, cfg, balance)
+            except ApiError as exc:
                 console.error(str(exc))
             continue
         try:
@@ -854,6 +914,7 @@ def main(argv=None):
     handlers = {
         "setup": cmd_setup,
         "config": cmd_config,
+        "balance": cmd_balance,
         "chat": cmd_chat,
         "do": cmd_do,
         "ask": cmd_ask,
@@ -880,7 +941,7 @@ def main(argv=None):
         handler = handlers.get(args.command)
         if not handler:
             parser.error("未知命令：%s" % args.command)
-        if args.command in ("setup", "config", "sessions"):
+        if args.command in ("setup", "config", "sessions", "balance"):
             return handler(args, cfg, console)
         return handler(args, cfg, console, req)
     except KeyboardInterrupt:

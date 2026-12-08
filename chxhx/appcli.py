@@ -10,6 +10,7 @@ import subprocess
 import zipfile
 from pathlib import Path
 
+from . import __version__
 from .agent import run_agent
 from .apk import build_apk, ensure_android_jar, setup_apk, toolchain_status
 from .assets import ensure_pwa_icons
@@ -444,6 +445,10 @@ def cmd_demo(args, cfg, console, req):
     ensure_dir(target)
     shutil.copytree(str(template), str(target), dirs_exist_ok=True)
     meta = load_app_meta(target, create=False)
+    generator = "ChxHx %s" % __version__
+    if meta.get("generator") != generator:
+        meta["generator"] = generator
+        save_app_meta(target, meta)
     _finalize_web(target, meta, console)
     report = validate_project(target)
     console.section("演示应用已生成")

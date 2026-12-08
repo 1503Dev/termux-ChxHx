@@ -1,3 +1,6 @@
+import contextlib
+import io
+import json
 import os
 import sys
 import unittest
@@ -85,6 +88,45 @@ class CliTests(unittest.TestCase):
                 code = main(["ask", "解释一下", "--workspace", str(ws)])
         self.assertEqual(code, 0)
         self.assertEqual(list(ws.iterdir()), [])
+
+    def test_balance_json(self):
+        server = FakeDeepSeekServer([])
+        out = io.StringIO()
+        with server:
+            with mock.patch.dict(os.environ, {
+                "DEEPSEEK_API_KEY": "sk-test",
+                "DEEPSEEK_BASE_URL": server.base_url,
+            }, clear=False):
+                with contextlib.redirect_stdout(out):
+                    code = main(["balance", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload["is_available"])
+        self.assertEqual(payload["balance_infos"][0]["currency"], "CNY")
+        self.assertEqual(payload["balance_infos"][0]["total_balance"], "110.00")
+
+    def test_balance_human_readable(self):
+        server = FakeDeepSeekServer([])
+        out = io.StringIO()
+        with server:
+            with mock.patch.dict(os.environ, {
+                "DEEPSEEK_API_KEY": "sk-test",
+                "DEEPSEEK_BASE_URL": server.base_url,
+            }, clear=False):
+                with contextlib.redirect_stdout(out):
+                    code = main(["balance"])
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("¥110.00", text)
+        self.assertIn("账户可用", text)
+
+    def test_balance_without_key(self):
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}, clear=False):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main(["balance"])
+        self.assertEqual(code, 1)
+        self.assertIn("API Key", out.getvalue())
 
 
 if __name__ == "__main__":

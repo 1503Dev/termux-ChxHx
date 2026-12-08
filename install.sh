@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ChxHx 1.0.1 build2 · 1503Dev 开发组 · Termux 安装脚本
+# ChxHx 1.0.2 · 1503Dev 开发组 · Termux 安装脚本
 # 用法：bash install.sh [--yes] [--keep-old]
 grep -q $'\r' "$0" 2>/dev/null && sed -i 's/\r$//' "$0" && exec bash "$0" "$@" # crlf-guard
 set -euo pipefail
@@ -40,7 +40,7 @@ if [ ! -d "$ROOT/chxhx" ]; then
   fail "找不到 $ROOT/chxhx，请在 ChxHx 发布包根目录运行本脚本。"
 fi
 
-say "ChxHx 1.0.1 build2 · 1503Dev 开发组"
+say "ChxHx 1.0.2 · 1503Dev 开发组"
 say "  程序/数据目录: $CHXHX_ROOT"
 say "  启动器:        $BIN_DIR/chxhx"
 say ""
@@ -147,7 +147,7 @@ exec python3 -m chxhx "\$@"
 EOF
 chmod 755 "$BIN_DIR/chxhx"
 printf '%s\n' "$BIN_DIR" > "$CHXHX_ROOT/.bin-dir"
-printf '{"version":"1.0.1-build2","installed_at":"%s","root":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$CHXHX_ROOT" > "$CHXHX_ROOT/.install.json"
+printf '{"version":"1.0.2","installed_at":"%s","root":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$CHXHX_ROOT" > "$CHXHX_ROOT/.install.json"
 
 say ""
 say "验证安装..."

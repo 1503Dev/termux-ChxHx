@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from chxhx import __version__
 from chxhx.agent import run_agent
 from chxhx.cli import main
 from chxhx.config import Config, load_app_meta
@@ -40,7 +41,7 @@ class AppTests(unittest.TestCase):
         target = self._demo()
         self.assertTrue((target / "app.json").exists())
         self.assertTrue((target / "index.html").exists())
-        self.assertEqual(load_app_meta(target)["generator"], "ChxHx 1.0.1 build2")
+        self.assertEqual(load_app_meta(target)["generator"], "ChxHx %s" % __version__)
         self.assertEqual(main(["validate", str(target)]), 0)
         self.assertEqual(main(["list"]), 0)
 

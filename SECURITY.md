@@ -10,7 +10,10 @@ export CHXHX_HOME="$HOME/.local/share/chxhx"
 ```
 
 - 不要把 `config.json`、API Key 截图、日志或会话文件发到公开仓库。
-- `run_command` 会从子进程环境中移除 `DEEPSEEK_API_KEY` 和 `CHXHX_API_KEY`，但这不能阻止命令读取配置文件本身。
+- `run_command` 会从子进程环境中移除 `DEEPSEEK_API_KEY` 和 `CHXHX_API_KEY`。
+- 直接读取配置文件也会被拦截：只读模式只能访问工作区内的路径，任何模式都不允许
+  shell / `read_file` 读取 `config.json`、keystore、会话日志和 `.env` 等密钥文件；
+  工具输出里的 Key 会被脱敏（详见下面“只读模式的路径边界”）。
 
 ## 数据发送
 
@@ -29,6 +32,26 @@ export CHXHX_HOME="$HOME/.local/share/chxhx"
 - `rm -rf`、安装依赖、`git push`、`chmod`、`ssh` 等会请求 y/N。
 - `sudo`、`su`、`mkfs`、`dd if=`、`shutdown` 等被阻止。
 - 只读模式（`ask`/`review`）限制为读取/搜索/只读 Git/测试，但仍会执行测试命令。
+
+### 只读模式的路径边界
+
+只读模式下的 shell 命令**只能引用工作区（`workspace/`、`apps/`）内的路径**，这是为了
+防止模型用 `cat` / `head` / `grep` 读到工作区外的 `config.json` 并泄露 API Key：
+
+- 绝对路径、`~`、`$HOME`/`${HOME}`、`..` 只要解析后落在工作区外就被拒绝；
+- 命令替换 `$(...)`、反引号、`eval`、`xargs`、`find -exec`/`-delete`/`-fprint`、
+  嵌套 `sh -c`、输出重定向 `>` 在只读模式一律拒绝（它们能绕过路径检查或写文件）；
+- 管道/`&&`/`;` 的每一段都会单独检查白名单，`echo hi | rm -rf .` 这类写法会被拒绝；
+- `cd` 只允许切到工作区内已存在的目录。
+
+任何模式（含 `do`/`fix`/`chat`）都不允许 shell 或 `read_file` 读取以下内容：
+
+- ChxHx 的 `config.json`、`debug.keystore`、`sessions/`、`logs/`、`state/`；
+- `~/.config`、`~/.ssh`、`~/.gnupg`、`~/.netrc`、`~/.termux`；
+- `.env`、`.netrc`、`id_rsa`、`*.keystore`、`*.jks`、`*.p12`、`*.pfx`、`*.kdbx` 等密钥/凭据文件。
+
+最后还有一层兜底：工具输出里出现的 API Key 会被脱敏（`sk-R…cdef`），即使某个命令
+意外打印了密钥，也不会被发送给模型。
 
 只在你信任的仓库、且已备份的情况下运行。
 

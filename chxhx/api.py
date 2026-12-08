@@ -11,12 +11,15 @@ import socket
 import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
 from . import __version__
 from .errors import ApiError
 from .utils import truncate
+
+CURRENCY_SYMBOLS = {"CNY": "¥", "USD": "$", "EUR": "€"}
 
 
 @dataclass
@@ -33,6 +36,137 @@ class ChatResult:
     @property
     def has_tool_calls(self):
         return bool(self.tool_calls)
+
+
+@dataclass
+class BalanceInfo:
+    """单个币种的余额明细（DeepSeek 目前只有 CNY / USD）。"""
+
+    currency: str = ""
+    total_balance: str = "0.00"
+    granted_balance: str = "0.00"
+    topped_up_balance: str = "0.00"
+
+    def symbol(self):
+        if not self.currency:
+            return ""
+        return CURRENCY_SYMBOLS.get(self.currency, self.currency + " ")
+
+    def display_total(self):
+        return "%s%s" % (self.symbol(), self.total_balance or "0.00")
+
+    def total_value(self):
+        """尽力转成 float，失败返回 None（仅用于判断是否为零）。"""
+        try:
+            return float(self.total_balance)
+        except (TypeError, ValueError):
+            return None
+
+    def to_dict(self):
+        return {
+            "currency": self.currency,
+            "symbol": self.symbol().strip(),
+            "total_balance": self.total_balance,
+            "granted_balance": self.granted_balance,
+            "topped_up_balance": self.topped_up_balance,
+        }
+
+
+@dataclass
+class Balance:
+    """GET /user/balance 的结果：是否可用 + 各币种明细。"""
+
+    is_available: bool = False
+    infos: list = field(default_factory=list)
+    raw: dict = field(default_factory=dict)
+
+    @property
+    def currencies(self):
+        return [info.currency for info in self.infos if info.currency]
+
+    def summary(self):
+        if not self.infos:
+            text = "接口未返回余额明细"
+        else:
+            parts = []
+            for info in self.infos:
+                item = info.display_total()
+                extras = []
+                if info.topped_up_balance:
+                    extras.append("充值 %s%s" % (info.symbol(), info.topped_up_balance))
+                if info.granted_balance:
+                    extras.append("赠送 %s%s" % (info.symbol(), info.granted_balance))
+                if extras:
+                    item += "（%s）" % " / ".join(extras)
+                parts.append(item)
+            text = "余额：%s" % "；".join(parts)
+        if not self.is_available:
+            text += " · 账户当前不可用"
+        return text
+
+    def to_dict(self):
+        return {
+            "is_available": self.is_available,
+            "balance_infos": [info.to_dict() for info in self.infos],
+        }
+
+
+def _amount_text(value):
+    """把接口里的金额（字符串或数字）统一成两位小数字符串。"""
+    if value is None:
+        return "0.00"
+    if isinstance(value, bool):
+        return "0.00"
+    if isinstance(value, (int, float)):
+        try:
+            return "%.2f" % float(value)
+        except (TypeError, ValueError, OverflowError):
+            return "0.00"
+    text = str(value).strip()
+    if not text:
+        return "0.00"
+    try:
+        return "%.2f" % float(text)
+    except ValueError:
+        return text[:32]
+
+
+def _truthy(value):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in ("1", "true", "yes", "on", "y")
+
+
+def parse_balance(raw):
+    """解析 /user/balance 响应；格式异常时抛 ApiError。"""
+    if not isinstance(raw, dict):
+        raise ApiError("余额接口返回格式异常。")
+    infos = []
+    for item in raw.get("balance_infos") or []:
+        if not isinstance(item, dict):
+            continue
+        infos.append(
+            BalanceInfo(
+                currency=str(item.get("currency") or "").strip().upper(),
+                total_balance=_amount_text(item.get("total_balance")),
+                granted_balance=_amount_text(item.get("granted_balance")),
+                topped_up_balance=_amount_text(item.get("topped_up_balance")),
+            )
+        )
+    return Balance(is_available=_truthy(raw.get("is_available")), infos=infos, raw=raw)
+
+
+def api_origin(base_url):
+    """从 base_url 取 scheme://host[:port]，用于兼容带 /v1 前缀的代理。"""
+    try:
+        parts = urllib.parse.urlsplit(str(base_url or ""))
+    except ValueError:
+        return ""
+    if not parts.scheme or not parts.netloc:
+        return ""
+    return "%s://%s" % (parts.scheme, parts.netloc)
 
 
 class DeepSeekClient:
@@ -277,6 +411,34 @@ class DeepSeekClient:
             if exc.status == 404:
                 return True, "服务可达（该兼容端点没有 /models）"
             return False, str(exc)
+
+    def balance_urls(self):
+        """余额接口候选地址：先试 base_url，再回退到同一主机的根路径。"""
+        urls = []
+        for base in (self.base_url, api_origin(self.base_url)):
+            if not base:
+                continue
+            url = base + "/user/balance"
+            if url not in urls:
+                urls.append(url)
+        return urls
+
+    def get_balance(self, timeout=20):
+        """GET /user/balance 查询账户余额，不消耗 token。失败抛 ApiError。"""
+        if not self.api_key:
+            raise ApiError("尚未配置 DeepSeek API Key。运行 `chxhx setup` 或设置 DEEPSEEK_API_KEY。")
+        last_error = None
+        for url in self.balance_urls():
+            try:
+                raw = self._request_json("GET", url, timeout=timeout)
+            except ApiError as exc:
+                # 只有 404 才回退到主机根路径；其它错误（401/402/超时）直接抛出。
+                if exc.status != 404:
+                    raise
+                last_error = exc
+                continue
+            return parse_balance(raw)
+        raise last_error or ApiError("查不到 DeepSeek 余额接口。")
 
 
 def normalize_messages(messages):

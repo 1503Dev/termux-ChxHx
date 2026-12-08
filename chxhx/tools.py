@@ -2,6 +2,7 @@
 
 文件工具被限制在工作区内；run_command 允许真实 shell，但对安装、联网、
 删除大量文件、git push 等操作请求用户确认。
+
 """
 
 import fnmatch
@@ -26,7 +27,7 @@ from .project import (
     test_command,
 )
 from .storage import backup_file
-from .utils import human_bytes, is_relative_to, read_text, truncate
+from .utils import human_bytes, is_relative_to, read_text, redact_secrets, truncate
 
 MAX_FILE_BYTES = 512 * 1024
 MAX_READ_BYTES = 240 * 1024
@@ -47,11 +48,28 @@ CONFIRM_PATTERNS = [
     r"\bwget\b.*\|\s*(ba)?sh\b", r"\bssh\b", r"\bscp\b",
 ]
 READONLY_ALLOW = re.compile(
-    r"^\s*(git\s+(status|diff|log|show|rev-parse)|"
-    r"ls|cat|head|tail|grep|rg|find|wc|du|file|stat|pwd|echo|"
+    r"^\s*(git\s+(status|diff|log|show|rev-parse|ls-files|blame|shortlog|show-ref)|"
+    r"cd|ls|cat|head|tail|grep|rg|find|wc|du|file|stat|pwd|echo|"
     r"python3?\s+-m\s+(pytest|unittest|json\.tool|compileall)|"
     r"node\s+--check|npm\s+(test|run\s+test)|pytest|go\s+test|cargo\s+test)\b"
 )
+
+# 只读模式下禁止的 shell 写法：它们能绕过路径检查或产生写入
+READONLY_DENY = [
+    (r"\$\(", "命令替换 $( )"),
+    (r"`", "反引号命令替换"),
+    (r"\beval\b", "eval"),
+    (r"\bxargs\b", "xargs"),
+    (r"\b(?:ba|z|k|da|fi)?sh\s+-c\b", "嵌套 shell -c"),
+    (r"\bprintenv\b", "printenv"),
+    (r"\b-tee\w*\b", "tee"),
+    (r"(?<![-\w])(?:-exec\w*|-ok\w*|-delete|-fprint\w*|-fls)", "find 的执行/写文件动作"),
+    (r"(?<![0-9&>])>{1,2}(?!&)", "输出重定向"),
+]
+
+# 任何模式都不允许 shell 读取的敏感文件名（私钥、环境变量文件等）
+SENSITIVE_NAMES = {".env", ".netrc", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"}
+SENSITIVE_SUFFIXES = (".keystore", ".jks", ".p12", ".pfx", ".kdbx")
 
 
 @dataclass
@@ -175,6 +193,8 @@ def tool_list_tree(ctx, args):
 def tool_read_file(ctx, args):
     path = args.get("path")
     target = resolve_path(ctx, str(path), must_exist=True)
+    if _looks_sensitive(target):
+        _error("不能读取密钥/凭据文件：%s" % _rel(ctx, target))
     if target.is_dir():
         _error("这是目录，请用 list_tree。")
     if is_binary(target):
@@ -306,6 +326,8 @@ def tool_search_text(ctx, args):
             continue
         if is_binary(path):
             continue
+        if _looks_sensitive(path):
+            continue
         try:
             if path.stat().st_size > 2 * 1024 * 1024:
                 continue
@@ -373,9 +395,185 @@ def _capture(args, cwd, timeout, env, limit=MAX_OUTPUT):
     return code, out[0] if out else "", err[0] if err else "", timed_out
 
 
+def _shell_segments(command):
+    """按 ; | && || 换行 拆分命令，忽略引号内的分隔符。"""
+    segments, buf, quote = [], [], None
+    index, length = 0, len(command)
+    while index < length:
+        char = command[index]
+        nxt = command[index + 1] if index + 1 < length else ""
+        if quote:
+            buf.append(char)
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in ("'", '"'):
+            quote = char
+            buf.append(char)
+        elif char == "&":
+            if nxt == ">" or (buf and buf[-1] == ">"):
+                buf.append(char)          # 2>&1 / &> 的一部分
+            elif nxt == "&":
+                segments.append("".join(buf))
+                buf = []
+                index += 1
+            else:
+                segments.append("".join(buf))
+                buf = []
+        elif char in "|;\n":
+            segments.append("".join(buf))
+            buf = []
+            if char == "|" and nxt == "|":
+                index += 1
+        else:
+            buf.append(char)
+        index += 1
+    segments.append("".join(buf))
+    return [seg.strip() for seg in segments if seg.strip()]
+
+
+def _shell_tokens(text):
+    try:
+        return shlex.split(text, comments=False, posix=True)
+    except ValueError:
+        return [chunk for chunk in re.split(r"\s+", text) if chunk]
+
+
+def _command_roots(ctx):
+    roots = [Path(ctx.workspace).resolve()]
+    for root in (ctx.allowed_roots or []):
+        try:
+            roots.append(Path(root).expanduser().resolve())
+        except (OSError, ValueError):
+            continue
+    return roots
+
+
+def _sensitive_paths():
+    """shell 一律不允许读取的路径（ChxHx 配置、密钥、会话与日志）。"""
+    candidates = []
+    try:
+        from .storage import config_path, home, keystore_path
+        candidates.extend([
+            config_path(),
+            keystore_path(),
+            home() / "config.json",
+            home() / "sessions",
+            home() / "logs",
+            home() / "state",
+        ])
+    except Exception:
+        pass
+    user_home = Path.home()
+    candidates.extend([
+        user_home / "config.json",
+        user_home / ".config",
+        user_home / ".ssh",
+        user_home / ".gnupg",
+        user_home / ".netrc",
+        user_home / ".termux",
+    ])
+    resolved = []
+    for item in candidates:
+        try:
+            resolved.append(Path(item).expanduser().resolve())
+        except (OSError, ValueError):
+            continue
+    return resolved
+
+
+def _looks_sensitive(target):
+    name = Path(target).name.lower()
+    if name in SENSITIVE_NAMES:
+        return True
+    return name.endswith(SENSITIVE_SUFFIXES)
+
+
+def _command_path_tokens(command):
+    """从命令的每个片段里提取路径参数（变量/引号先做剥离与展开）。"""
+    for segment in _shell_segments(command):
+        for token in _shell_tokens(segment):
+            token = token.strip()
+            if not token:
+                continue
+            if token.startswith("-"):
+                if "=" not in token:
+                    continue
+                token = token.split("=", 1)[1]      # --file=/path
+            elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
+                token = token.split("=", 1)[1]      # FOO=/path
+            token = token.strip("\"'")
+            if token:
+                yield token
+
+
+def _resolve_command_target(ctx, raw):
+    text = raw.replace("${PWD}", str(ctx.workspace)).replace("$PWD", str(ctx.workspace))
+    try:
+        text = os.path.expandvars(text)
+    except Exception:
+        return None
+    if "$" in text:
+        return None
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        path = ctx.workspace / path
+    try:
+        return path.resolve()
+    except (OSError, ValueError):
+        return None
+
+
+def _check_readonly_command(ctx, command):
+    """只读模式：逐段校验命令白名单，并禁止绕过手段。"""
+    segments = _shell_segments(command)
+    if not segments:
+        _error("command 不能为空。")
+    for segment in segments:
+        if not READONLY_ALLOW.match(segment):
+            _error(
+                "只读模式只允许 git status/diff/log、读取/搜索、测试等只读命令，不允许：%s"
+                % truncate(segment, 120)
+            )
+    for pattern, label in READONLY_DENY:
+        if re.search(pattern, command):
+            _error("只读模式不允许 %s（可能绕过工作区限制或写入文件）。" % label)
+    for segment in segments:
+        tokens = _shell_tokens(segment)
+        if tokens and os.path.basename(tokens[0]) == "cd":
+            if len(tokens) != 2:
+                _error("只读模式只允许 cd 到工作区内已存在的目录：%s" % segment)
+
+
+def _check_command_paths(ctx, command):
+    """拒绝读取敏感文件；只读模式下把路径参数限制在工作区根目录内。"""
+    roots = _command_roots(ctx)
+    sensitive = _sensitive_paths()
+    for raw in _command_path_tokens(command):
+        target = _resolve_command_target(ctx, raw)
+        if target is None:
+            if ctx.read_only:
+                _error("无法校验路径（包含未知变量或非法字符）：%s" % raw)
+            continue
+        if _looks_sensitive(target):
+            _error("命令不能读取密钥/凭据文件：%s" % raw)
+        for item in sensitive:
+            if target == item or is_relative_to(target, item):
+                _error("命令不能读取 ChxHx 的配置、密钥或会话日志：%s" % raw)
+        if not ctx.read_only:
+            continue
+        if not any(is_relative_to(target, root) for root in roots):
+            _error(
+                "只读模式只能访问工作区内的路径：%s\n可用根目录：%s"
+                % (raw, "、".join(str(root) for root in roots))
+            )
+
+
 def _check_cd_roots(ctx, command):
-    if not ctx.allowed_roots:
+    if not ctx.allowed_roots and not ctx.read_only:
         return
+    roots = _command_roots(ctx)
     for match in re.finditer(r"(?:^|[;&|]\s*)cd\s+([^\s;&|]+)", command):
         raw = match.group(1).strip("\"'")
         if not raw or raw.startswith("$"):
@@ -384,7 +582,7 @@ def _check_cd_roots(ctx, command):
         if not target.is_absolute():
             target = ctx.workspace / target
         target = target.resolve()
-        if not any(is_relative_to(target, Path(root).resolve()) for root in ctx.allowed_roots):
+        if not any(is_relative_to(target, root) for root in roots):
             _error("cd 目标被限制在 ChxHx 的 1503Dev 工作区内：%s" % raw)
 
 
@@ -396,11 +594,14 @@ def tool_run_command(ctx, args):
         _error("只读模式只允许 git status/diff/log、读取/搜索、测试等只读命令。")
     if not ctx.config.allow_shell:
         _error("配置禁用了 shell。")
+    if ctx.read_only:
+        _check_readonly_command(ctx, command)
     _check_cd_roots(ctx, command)
     lowered = command.lower()
     for pattern in BLOCKED_PATTERNS:
         if re.search(pattern, lowered):
             _error("命令被安全策略阻止：%s" % command)
+    _check_command_paths(ctx, command)
     for pattern in CONFIRM_PATTERNS:
         if re.search(pattern, lowered):
             if not ctx.ask("执行可能修改环境/外部状态的命令？\n  %s" % command, default=False):
@@ -420,8 +621,8 @@ def tool_run_command(ctx, args):
     elapsed = time.time() - started
     ctx.stats["commands"] = ctx.stats.get("commands", 0) + 1
     if timed_out:
-        return "命令超时（%ss，已终止）。\nstdout:\n%s\nstderr:\n%s" % (
-            timeout, truncate(out, 8000), truncate(err, 4000))
+        return redact_secrets("命令超时（%ss，已终止）。\nstdout:\n%s\nstderr:\n%s" % (
+            timeout, truncate(out, 8000), truncate(err, 4000)), _secret_values(ctx))
     result = "退出码：%d（%.1fs）\n" % (code, elapsed)
     if out:
         result += "stdout:\n" + truncate(out, 12000) + "\n"
@@ -429,7 +630,7 @@ def tool_run_command(ctx, args):
         result += "stderr:\n" + truncate(err, 8000) + "\n"
     if not out and not err:
         result += "（无输出）"
-    return result.strip()
+    return redact_secrets(result.strip(), _secret_values(ctx))
 
 
 def tool_run_tests(ctx, args):
@@ -605,6 +806,18 @@ READONLY_TOOLS = {
 }
 
 
+def _secret_values(ctx):
+    values = []
+    api_key = getattr(getattr(ctx, "config", None), "api_key", "")
+    if api_key:
+        values.append(str(api_key))
+    for name in ("DEEPSEEK_API_KEY", "CHXHX_API_KEY"):
+        value = os.environ.get(name)
+        if value:
+            values.append(value)
+    return values
+
+
 def execute_tool(ctx, name, arguments):
     func = TOOL_FUNCTIONS.get(name)
     if not func:
@@ -620,16 +833,17 @@ def execute_tool(ctx, name, arguments):
             return "错误：工具参数不是有效 JSON：%s" % truncate(arguments, 500)
     if not isinstance(arguments, dict):
         return "错误：工具参数必须是对象。"
+    secrets = _secret_values(ctx)
     try:
-        result = func(ctx, arguments)
+        result = redact_secrets(func(ctx, arguments), secrets)
         if ctx.log_event:
             ctx.log_event("tool", {"name": name, "arguments": arguments, "result": str(result)[:3000]})
         return str(result)
     except ToolError as exc:
         if ctx.log_event:
             ctx.log_event("tool_error", {"name": name, "error": str(exc)})
-        return "错误：%s" % exc
+        return redact_secrets("错误：%s" % exc, secrets)
     except Exception as exc:
         if ctx.log_event:
             ctx.log_event("tool_exception", {"name": name, "error": "%s: %s" % (type(exc).__name__, exc)})
-        return "工具异常：%s: %s" % (type(exc).__name__, exc)
+        return redact_secrets("工具异常：%s: %s" % (type(exc).__name__, exc), secrets)

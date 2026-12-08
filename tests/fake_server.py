@@ -21,8 +21,12 @@ class _FakeHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path.rstrip("/") in ("/models", "/v1/models"):
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path in ("/models", "/v1/models"):
             self._send_json({"object": "list", "data": [{"id": "deepseek-flash", "object": "model"}]})
+        elif path == "/user/balance":
+            self.server.balance_requests.append(self.headers.get("Authorization", ""))
+            self._send_json(self.server.balance)
         else:
             self._send_json({"error": {"message": "not found"}}, status=404)
 
@@ -78,14 +82,33 @@ class _FakeHandler(BaseHTTPRequestHandler):
         self._send_json(response)
 
 
+DEFAULT_BALANCE = {
+    "is_available": True,
+    "balance_infos": [
+        {
+            "currency": "CNY",
+            "total_balance": "110.00",
+            "granted_balance": "10.00",
+            "topped_up_balance": "100.00",
+        }
+    ],
+}
+
+
 class FakeDeepSeekServer:
-    def __init__(self, actions):
+    def __init__(self, actions, balance=None):
         self.actions = list(actions)
         self.requests = []
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _FakeHandler)
         self.httpd.actions = self.actions
         self.httpd.requests = self.requests
+        self.httpd.balance = balance if balance is not None else dict(DEFAULT_BALANCE)
+        self.httpd.balance_requests = []
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @property
+    def balance_requests(self):
+        return self.httpd.balance_requests
 
     @property
     def base_url(self):

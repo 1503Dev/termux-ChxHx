@@ -5,6 +5,7 @@ import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from . import __version__
 from .errors import ConfigError
 from .storage import AUTHOR, config_path, default_projects_dir
 from .utils import (
@@ -162,7 +163,7 @@ def project_meta_defaults(project, title=None, target="web"):
         "entry": "index.html" if target == "web" else "main.py",
         "icon": "icon.svg" if target == "web" else "",
         "created_at": now_iso(),
-        "generator": "ChxHx 1.0.1 build2",
+        "generator": "ChxHx %s" % __version__,
         "author": AUTHOR,
     }
 

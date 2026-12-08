@@ -4,7 +4,7 @@
 > **AI 与隐私提示**：输出由大模型生成，可能错误；请自行审查后再使用。你选择发送的代码、materials 和问题会发送到你配置的 API 服务商；不要放入无权上传的代码、密钥、个人信息或敏感数据。
 
 
-**版本：1.0.1 (build2)**
+**版本：1.0.2**
 
 ## 上一代AppForge复制黏贴过来的功能
 
@@ -34,7 +34,7 @@ chxhx improve ~/storage/emulated/0/1503Dev/ChxHx/apps/demo-ledger "增加导出 
 
 ### 1. 安装
 
-把 `ChxHx-1.0.1-build2.zip` 传到手机，解压后进入 `ChxHx/`：
+把 `ChxHx-1.0.2.zip` 传到手机，解压后进入 `ChxHx/`：
 
 ```bash
 cd ~/storage/shared/Download/ChxHx
@@ -94,6 +94,7 @@ chxhx fix                 # 运行测试并修复
 | `chxhx sessions [list/show/latest]` | 查看/恢复会话 |
 | `chxhx init [目录] [--git]` | 初始化工作区 |
 | `chxhx config` | 查看/修改配置 |
+| `chxhx balance [--json]` | 查询 DeepSeek 账户余额（不消耗 token） |
 | `chxhx doctor [--fix]` | 环境检查/按需安装 |
 | `chxhx paths` | 显示全部存储目录 |
 | `chxhx tools` | 列出 Agent 工具 |
@@ -128,7 +129,8 @@ chxhx do "把数据库访问层从同步改成 async，保持接口兼容，补�
 chxhx ask "为什么这个接口在并发下会返回 409？"
 ```
 
-只读模式：字面意思，可以读文件，不能改东西
+只读模式：字面意思，可以读文件，不能改东西。shell 也只能访问工作区内的路径，
+读不到 `config.json`、`.env`、私钥这类文件（详见 [SECURITY.md](SECURITY.md)）。
 
 ### 代码审查
 
@@ -164,6 +166,42 @@ chxhx chat --resume s-20261205-...
 ```
 
 会话保存在 `/storage/emulated/0/1503Dev/ChxHx/sessions/`；图片 base64 不会写入会话，避免文件膨胀。
+
+### 查询 DeepSeek 余额
+
+```bash
+chxhx balance
+chxhx balance --json
+```
+
+调用 `GET <base_url>/user/balance`
+
+```text
+DeepSeek 余额
+──────────────────────
+  接口：https://api.deepseek.com/user/balance
+  账户：sk-1…abcd
+
+  CNY 余额
+    总余额    ¥110.00
+    充值余额  ¥100.00
+    赠送余额  ¥10.00
+
+✓ 账户可用。
+```
+
+`chat` 里也可以直接用 `/balance` 查看；`--json` 输出适合脚本处理的原始结构：
+
+```json
+{
+  "is_available": true,
+  "balance_infos": [
+    {"currency": "CNY", "symbol": "¥", "total_balance": "110.00", "granted_balance": "10.00", "topped_up_balance": "100.00"}
+  ]
+}
+```
+
+如果 `base_url` 是带 `/v1` 前缀的兼容代理，命令会先试 `<base_url>/user/balance`，返回 404 时自动回退到同一主机的 `/user/balance`。
 
 ---
 
@@ -226,8 +264,13 @@ ChxHx 不会静默安装大依赖。相关命令需要环境时，会询问：
   - `git push`、`git reset --hard`、`git clean`
   - `chmod`、`chown`、`curl|sh`、`wget|sh`、`ssh`、`scp`
 - 阻止 `sudo`、`su`、`mkfs`、`dd if=`、`shutdown`、`reboot` 等。
-- 只读模式（`ask`/`review`）只暴露读取、搜索、只读 Git、测试等工具。
+- 只读模式（`ask`/`review`）只暴露读取、搜索、只读 Git、测试等工具，且 shell 路径参数
+  必须落在工作区内（拦截 `cat ~/config.json`、`$HOME`、`..`、软链接等越界读法）。
+- 只读模式拒绝命令替换 `$(...)`、反引号、`eval`、`xargs`、`find -exec/-delete`、
+  嵌套 `sh -c`、输出重定向 `>`；管道每一段都要匹配只读白名单。
 - 不把 API Key 写入项目/日志/会话；`run_command` 会移除 `DEEPSEEK_API_KEY`/`CHXHX_API_KEY` 环境变量。
+- 任何模式都不允许读取 `config.json`、keystore、会话/日志目录、`.env`、`*.keystore` 等敏感文件；
+  工具输出里的 API Key 会被脱敏成 `sk-R…cdef`。
 - 所有执行都有超时和输出上限。
 
 > 这不是强沙箱。Agent 通过 shell 仍可执行你允许的任意命令；只让你信任的项目和提示词运行它。
@@ -343,4 +386,4 @@ chxhx improve 项目目录 "继续完成未完成的部分"
 
 MIT。见 [LICENSE](LICENSE)。
 
-由 **1503Dev** 制作 · **ChxHx 1.0.1 build2**
+由 **1503Dev** 制作 · **ChxHx 1.0.2**
