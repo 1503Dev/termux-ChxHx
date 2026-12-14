@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.3 2026-12-13
+
+- 修复 chat 续聊把用户输入静默丢弃的严重bug
+- 新增工作区快照与覆盖回滚
+- 新增安全模式 `safe_mode`（默认关闭）：编程Agent每次调用工具都带 `reason`，
+  开启后由第二个 Agent 审查理由与参数是否越权；判定拒绝则不执行该工具并告知模型；
+  没写 reason、审查请求失败、`finish`/`update_plan` 跳过审查，防止卡任务
+- 新增联网开关 `web_access`（默认关闭）+ 对应工具 `web_search` / `web_fetch`：
+  模型在对话里自己决定搜索/抓取；
+  只允许 http/https，拒绝内网/保留地址与带凭据 URL，有超时和 2MB 体积上限；
+  关闭时工具不出现在工具列表，硬编调用也会被拒。
+- 工具 schema 统一补充可选 `reason` 参数；`chxhx config` 新增
+  `--safe-mode/--no-safe-mode`、`--web/--no-web`、`--auto-snapshot/--no-auto-snapshot`；
+  环境变量新增 `CHXHX_SAFE_MODE`、`CHXHX_WEB_ACCESS`、`CHXHX_AUTO_SNAPSHOT`。
+
 ## 1.0.2 2026-12-08
 
 - 新增 `chxhx balance [--json] [--timeout N]`：调用 `GET /user/balance` 查询 DeepSeek 账户余额（总余额 / 充值 / 赠送），不消耗 token；`base_url` 带 `/v1` 前缀时自动回退到主机根路径。

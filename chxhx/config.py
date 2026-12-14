@@ -60,6 +60,12 @@ class Config:
     projects_dir: str = ""
     android_jar: str = ""
     auto_apk: bool = True
+    # 工作区快照：每次动手前自动留一份，最多保留最近 3 份，chxhx snapshot 回滚
+    auto_snapshot: bool = True
+    # 安全模式：第二个 Agent 审查每次工具调用的 reason，会额外消耗额度，默认关闭
+    safe_mode: bool = False
+    # 联网开关：决定模型能否用 web_search / web_fetch，默认关闭
+    web_access: bool = False
 
     def __post_init__(self):
         self.base_url = normalize_base_url(self.base_url)
@@ -76,6 +82,9 @@ class Config:
         self.projects_dir = str(Path(self.projects_dir).expanduser()) if self.projects_dir else str(default_projects_dir())
         self.android_jar = str(Path(self.android_jar).expanduser()) if self.android_jar else ""
         self.auto_apk = _bool(self.auto_apk, True)
+        self.auto_snapshot = _bool(self.auto_snapshot, True)
+        self.safe_mode = _bool(self.safe_mode, False)
+        self.web_access = _bool(self.web_access, False)
 
     def projects_path(self):
         return Path(self.projects_dir).expanduser().resolve()
@@ -132,6 +141,12 @@ def load_config(path=None):
         cfg.android_jar = os.environ["CHXHX_ANDROID_JAR"].strip()
     if os.environ.get("CHXHX_AUTO_APK") is not None:
         cfg.auto_apk = _bool(os.environ.get("CHXHX_AUTO_APK"), cfg.auto_apk)
+    if os.environ.get("CHXHX_AUTO_SNAPSHOT") is not None:
+        cfg.auto_snapshot = _bool(os.environ.get("CHXHX_AUTO_SNAPSHOT"), cfg.auto_snapshot)
+    if os.environ.get("CHXHX_SAFE_MODE") is not None:
+        cfg.safe_mode = _bool(os.environ.get("CHXHX_SAFE_MODE"), cfg.safe_mode)
+    if os.environ.get("CHXHX_WEB_ACCESS") is not None:
+        cfg.web_access = _bool(os.environ.get("CHXHX_WEB_ACCESS"), cfg.web_access)
     cfg.__post_init__()
     return cfg
 

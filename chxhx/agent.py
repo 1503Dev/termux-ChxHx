@@ -18,12 +18,17 @@ from .prompts import (
     system_prompt,
     truncation_message,
 )
+from .safety import SafetyReviewer
 from .sessions import sanitize_messages, save_session
+from .snapshot import create_snapshot
 from .storage import ensure_layout, logs_dir
-from .tools import READONLY_TOOLS, TOOL_SCHEMAS, ToolContext, execute_tool
+from .tools import READONLY_TOOLS, TOOL_SCHEMAS, WEB_TOOLS, ToolContext, execute_tool
 from .ui import Console, Spinner
 from .utils import ensure_dir, human_duration, is_relative_to, now_iso, truncate
 from .validator import validate_project
+
+# 安全模式不审查这些纯记账/收尾工具：审查它们只会白烧额度，还可能挡住收尾
+SAFE_MODE_SKIP = {"finish", "update_plan"}
 
 
 @dataclass
@@ -47,6 +52,10 @@ class AgentResult:
     limit_reached: bool = False
     no_tool_failure: bool = False
     files_written: int = 0
+    snapshot_id: str = ""
+    safety_reviews: int = 0
+    safety_blocks: int = 0
+    safety_usage: dict = field(default_factory=dict)
 
     @property
     def total_tokens(self):
@@ -186,6 +195,34 @@ def _compact(messages, logger, console):
     return head + [note] + compacted + tail
 
 
+def _prepare_history(history, mode, workspace):
+    """把旧会话整理成可继续的消息列表。
+
+    - 去掉旧的 system 消息，换成当前模式的 system 提示词（模式可能在续聊时变化）；
+    - 丢掉结尾没有回复的 tool_calls，避免 API 因 tool 消息缺失报 400。
+    """
+    messages = [dict(message) for message in (history or []) if isinstance(message, dict)]
+    messages = [message for message in messages if message.get("role") != "system"]
+    pending = None
+    for index, message in enumerate(messages):
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            answered = set()
+            for follow in messages[index + 1:]:
+                if follow.get("role") != "tool":
+                    break
+                answered.add(follow.get("tool_call_id") or "")
+            missing = [
+                call.get("id") for call in message["tool_calls"]
+                if (call.get("id") or "") not in answered
+            ]
+            if missing:
+                pending = index
+                break
+    if pending is not None:
+        messages = messages[:pending]
+    return [{"role": "system", "content": system_prompt(mode=mode, workspace=str(workspace))}] + messages
+
+
 def run_agent(
     workspace,
     task,
@@ -239,7 +276,8 @@ def run_agent(
         if bundle.text:
             user_text += "\n\n" + bundle.text
         user_content = build_user_content(user_text, bundle)
-        messages = list(history)
+        messages = _prepare_history(history, mode, workspace)
+        messages.append({"role": "user", "content": user_content})
     else:
         user_content = build_user_content(
             initial_message(task, context, mode=mode, material_summary=bundle.summary()),
@@ -271,6 +309,38 @@ def run_agent(
     tools = [tool for tool in TOOL_SCHEMAS if tool["function"]["name"] not in ({"finish"} if read_only else set())]
     if read_only:
         tools = [tool for tool in tools if tool["function"]["name"] in READONLY_TOOLS]
+    web_ok = bool(getattr(cfg, "web_access", False))
+    if not web_ok:
+        tools = [tool for tool in tools if tool["function"]["name"] not in WEB_TOOLS]
+
+    snapshot_info = {}
+    if not read_only and bool(getattr(cfg, "auto_snapshot", True)):
+        try:
+            snapshot = create_snapshot(workspace, label="%s-auto" % mode)
+        except (OSError, ValueError) as exc:
+            snapshot = {"ok": False, "reason": "%s: %s" % (type(exc).__name__, exc)}
+        if snapshot.get("ok"):
+            snapshot_info = {
+                "id": snapshot.get("id"),
+                "files": snapshot.get("file_count", 0),
+                "bytes": snapshot.get("total_bytes", 0),
+            }
+            console.detail(
+                "已保存工作区快照 %s（%d 个文件）；需要回滚：chxhx snapshot restore"
+                % (snapshot_info["id"], snapshot_info["files"]),
+                indent=2,
+            )
+        else:
+            console.warn("工作区快照未创建：%s" % (snapshot.get("reason") or "未知原因"))
+        logger.event("snapshot", snapshot_info or {"ok": False})
+
+    guard = None
+    if bool(getattr(cfg, "safe_mode", False)) and not read_only:
+        if not getattr(cfg, "api_key", ""):
+            console.warn("安全模式需要 API Key，本次跳过 reason 审查。")
+        else:
+            guard = SafetyReviewer(cfg, console=console, log_event=logger.event)
+            console.detail("安全模式：每次工具调用由第二个 Agent 审查 reason（会额外消耗额度）。", indent=2)
 
     def on_event(level, message):
         if level == "warn":
@@ -345,13 +415,36 @@ def run_agent(
                     args = json.loads(raw) if isinstance(raw, str) else raw
                 except ValueError:
                     args = raw
+                reason = ""
+                if isinstance(args, dict):
+                    reason = str(args.get("reason") or "").strip()
+                    if reason:
+                        args = {key: value for key, value in args.items() if key != "reason"}
                 console.print("\n%s %s %s" % (
                     console.magenta("▸"), console.bold("[%d/%d]" % (step, limit)),
                     _tool_label(name, args if isinstance(args, dict) else {}),
                 ))
+                if reason and console.verbose:
+                    console.detail("理由：" + truncate(reason, 200, "…"), indent=4)
+                if guard is not None and name not in SAFE_MODE_SKIP:
+                    verdict = guard.review(name, args, reason, task=task, workspace=str(workspace))
+                    if not verdict.allowed:
+                        ctx.stats["safety_blocks"] = ctx.stats.get("safety_blocks", 0) + 1
+                        console.warn("安全模式拦截 %s：%s" % (name, verdict.reason))
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": call.get("id", ""),
+                            "content": (
+                                "安全模式拦截：%s\n这次调用没有执行。\n"
+                                "请换一个更安全、或与用户任务更贴合的调用方式；"
+                                "如果确实必须这样做，先向用户说明原因。"
+                            ) % (verdict.reason or "审查不通过"),
+                        })
+                        logger.event("safe_block", {"tool": name, "reason": reason, "verdict": verdict.reason})
+                        continue
                 output = execute_tool(ctx, name, args)
                 _print_result(console, name, output)
-                logger.event("tool", {"name": name, "arguments": args, "result": output})
+                logger.event("tool", {"name": name, "arguments": args, "reason": reason, "result": output})
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": truncate(output, 50000)})
                 if ctx.finished:
                     break
@@ -396,6 +489,10 @@ def run_agent(
         limit_reached=bool(steps >= limit and not ctx.finished),
         no_tool_failure=bool(ctx.no_tool_failure),
         files_written=int(ctx.stats.get("files_written", 0) or 0),
+        snapshot_id=str(snapshot_info.get("id") or ""),
+        safety_reviews=int(getattr(guard, "reviews", 0) or 0),
+        safety_blocks=int(ctx.stats.get("safety_blocks", 0) or 0),
+        safety_usage=dict(getattr(guard, "usage", {}) or {}),
     )
     if not result.ok:
         if result.limit_reached:
@@ -427,5 +524,9 @@ def run_agent(
                 ) % (workspace, session_id or "<session-id>")
         else:
             result.error = "Agent 未完成（未调用 finish）"
+        if result.snapshot_id:
+            result.error += (
+                "\n如需回到本次运行前的状态：chxhx snapshot restore 1 --workspace %s" % workspace
+            )
     logger.event("end", {"ok": result.ok, "steps": result.steps, "usage": used, "summary": result.summary})
     return result

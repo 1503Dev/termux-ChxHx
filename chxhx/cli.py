@@ -17,6 +17,14 @@ from .project import find_project_root, git_summary, project_context
 from .requirements import RequirementManager
 from .server import serve
 from .sessions import latest_session, list_sessions, load_session, new_session, save_session
+from .snapshot import (
+    SNAPSHOT_KEEP,
+    clear_snapshots,
+    create_snapshot,
+    list_snapshots,
+    resolve_snapshot,
+    restore_snapshot,
+)
 from .storage import (
     allowed_workspace_roots,
     app_dir,
@@ -30,6 +38,7 @@ from .storage import (
     materials_dir,
     projects_dir,
     sessions_dir,
+    snapshots_dir,
     workspace_dir,
 )
 from .tools import TOOL_SCHEMAS, ToolContext, tool_git_diff, tool_run_command, tool_run_tests
@@ -102,13 +111,28 @@ HELP = {
         ["chxhx init ~/code/newproject --git"],
     ),
     "config": (
-        "chxhx config [--api-key KEY] [--model M] [--base-url URL] [--show]",
-        "查看或修改 chxhx 配置（API Key 会脱敏显示）。",
-        ["chxhx config --show", "chxhx config --model deepseek-flash"],
+        "chxhx config [--api-key KEY] [--model M] [--base-url URL] [--safe-mode] [--web] [--show]",
+        "查看或修改 chxhx 配置（API Key 会脱敏显示）；safe_mode / web_access 默认关闭。",
+        [
+            "chxhx config --show",
+            "chxhx config --model deepseek-flash",
+            "chxhx config --safe-mode      # 安全模式：第二个 Agent 审查工具调用 reason（额外消耗额度）",
+            "chxhx config --web            # 联网开关：允许模型 web_search / web_fetch",
+        ],
+    ),
+    "snapshot": (
+        "chxhx snapshot [list|create|restore|clear] [序号|ID] [--workspace DIR] [--yes]",
+        "工作区快照与覆盖回滚：纯本地文件复制。",
+        [
+            "chxhx snapshot                  # 查看当前工作区的快照",
+            "chxhx snapshot create           # 立刻给当前工作区拍一份",
+            "chxhx snapshot restore 1        # 回到最近一份（快照之后新建的文件会被删除）",
+            "chxhx snapshot restore 2 --yes  # 回到上一份，跳过确认",
+        ],
     ),
     "balance": (
         "chxhx balance [--json] [--timeout 20]",
-        "查询 DeepSeek 账户余额（GET /user/balance），不消耗 token。",
+        "查询 DeepSeek 账户余额（GET /user/balance）",
         ["chxhx balance", "chxhx balance --json"],
     ),
     "doctor": (
@@ -185,10 +209,26 @@ def build_parser():
     p.add_argument("--android-jar")
     p.add_argument("--auto-apk", dest="auto_apk", action="store_true", default=None)
     p.add_argument("--no-auto-apk", dest="auto_apk", action="store_false")
+    p.add_argument("--safe-mode", dest="safe_mode", action="store_true", default=None,
+                   help="开启安全模式：第二个 Agent 审查工具调用 reason（额外消耗额度）")
+    p.add_argument("--no-safe-mode", dest="safe_mode", action="store_false")
+    p.add_argument("--web", dest="web_access", action="store_true", default=None,
+                   help="允许模型用 web_search / web_fetch 联网")
+    p.add_argument("--no-web", dest="web_access", action="store_false")
+    p.add_argument("--auto-snapshot", dest="auto_snapshot", action="store_true", default=None)
+    p.add_argument("--no-auto-snapshot", dest="auto_snapshot", action="store_false")
     p.add_argument("--json", action="store_true")
     p.add_argument("--path", action="store_true")
 
-    p = sub.add_parser("balance", help="查询 DeepSeek 账户余额（不消耗 token）")
+    p = sub.add_parser("snapshot", help="工作区快照：查看/创建/回滚")
+    p.add_argument("action", nargs="?", default="list",
+                   choices=["list", "create", "restore", "rollback", "clear"])
+    p.add_argument("target", nargs="?", help="序号（1 = 最新）或快照 ID，默认最新")
+    p.add_argument("--workspace", default=".")
+    p.add_argument("--yes", action="store_true", help="跳过确认")
+    p.add_argument("--keep", nargs="*", default=[], help="回滚时保留的相对路径")
+
+    p = sub.add_parser("balance", help="查询 DeepSeek 账户余额")
     p.add_argument("--json", action="store_true")
     p.add_argument("--timeout", type=int, default=20)
 
@@ -362,6 +402,14 @@ def _print_agent_result(console, result):
         console.detail("测试：%s" % result.tests.get("command", ""), indent=2)
     if getattr(result, "files_written", 0):
         console.detail("写入文件：%d 个" % result.files_written, indent=2)
+    if getattr(result, "snapshot_id", ""):
+        console.detail("运行前快照：%s（回滚：chxhx snapshot restore 1 --workspace %s）"
+                       % (result.snapshot_id, result.workspace), indent=2)
+    if getattr(result, "safety_reviews", 0):
+        console.detail("安全模式：审查 %d 次，拦截 %d 次（审查 token：%d）" % (
+            result.safety_reviews, getattr(result, "safety_blocks", 0),
+            int((getattr(result, "safety_usage", {}) or {}).get("total_tokens", 0) or 0),
+        ), indent=2)
     if getattr(result, "validation", None) is not None and result.validation is not None:
         console.detail("应用校验：%s（%d 错误 / %d 警告）" % (
             "通过" if result.validation.ok else "未通过",
@@ -432,9 +480,22 @@ def cmd_config(args, cfg, console):
     if args.auto_apk is not None:
         cfg.auto_apk = args.auto_apk
         changed = True
+    if getattr(args, "safe_mode", None) is not None:
+        cfg.safe_mode = args.safe_mode
+        changed = True
+    if getattr(args, "web_access", None) is not None:
+        cfg.web_access = args.web_access
+        changed = True
+    if getattr(args, "auto_snapshot", None) is not None:
+        cfg.auto_snapshot = args.auto_snapshot
+        changed = True
     if changed:
         save_config(cfg)
         console.ok("配置已更新：%s" % config_path())
+        if getattr(args, "safe_mode", None):
+            console.warn("安全模式已开启：每次工具调用会多一次审查请求，会额外消耗额度。")
+        if getattr(args, "web_access", None):
+            console.warn("联网已开启：模型可以调用 web_search / web_fetch 访问公网。")
     data = cfg.to_dict()
     data["api_key"] = cfg.masked_key()
     data["config_path"] = str(config_path())
@@ -492,14 +553,83 @@ def cmd_balance(args, cfg, console):
     return 0
 
 
+def cmd_snapshot(args, cfg, console):
+    """工作区快照：list / create / restore / clear。纯本地文件复制，不依赖 Git。"""
+    workspace = ensure_allowed_workspace(_workspace(getattr(args, "workspace", ".")))
+    action = getattr(args, "action", "list") or "list"
+    if action == "create":
+        workspace.mkdir(parents=True, exist_ok=True)
+        meta = create_snapshot(workspace, label="manual")
+        if not meta.get("ok"):
+            console.error(meta.get("reason") or "快照失败。")
+            return 1
+        console.ok("已创建快照：%s（%d 个文件，%s）" % (
+            meta["id"], meta["file_count"], human_bytes(meta["total_bytes"])))
+        for item in (meta.get("skipped") or [])[:5]:
+            console.warn("未纳入快照：%s" % item)
+        _print_snapshots(workspace, console)
+        return 0
+    if action == "clear":
+        if not (args.yes or console.confirm("删除 %s 的全部快照？" % workspace, default=False)):
+            console.info("已取消。")
+            return 0
+        count = clear_snapshots(workspace)
+        console.ok("已删除 %d 份快照。" % count)
+        return 0
+    if action in ("restore", "rollback"):
+        row = resolve_snapshot(workspace, getattr(args, "target", None))
+        if not row:
+            console.error("没有找到快照。运行 chxhx snapshot list 查看。")
+            return 1
+        if not (args.yes or console.confirm(
+            "把 %s 覆盖回快照 %s？快照之后新建的文件会被删除。" % (workspace, row["id"]),
+            default=False,
+        )):
+            console.info("已取消。")
+            return 0
+        result = restore_snapshot(
+            workspace, row["id"], keep_extra=getattr(args, "keep", None),
+        )
+        if not result.get("ok"):
+            console.error(result.get("reason") or "回滚失败。")
+            return 1
+        console.section("回滚 · %s" % result["snapshot"])
+        console.detail("工作区：%s" % workspace, indent=2)
+        console.detail("快照时间：%s" % result.get("created", ""), indent=2)
+        console.detail("覆盖写入：%d 个文件" % result.get("restored", 0), indent=2)
+        console.detail("删除新增：%d 个文件" % len(result.get("removed") or []), indent=2)
+        for item in (result.get("removed") or [])[:10]:
+            console.detail("- %s" % item, indent=4)
+        for item in (result.get("failed") or [])[:10]:
+            console.warn("回滚失败：%s" % item)
+        console.ok("已回到快照状态。")
+        return 0
+    return _print_snapshots(workspace, console)
+
+
+def _print_snapshots(workspace, console):
+    rows = list_snapshots(workspace)
+    if not rows:
+        console.info("没有快照。运行 chxhx snapshot create，或用 chxhx do / chxhx chat 自动生成。")
+        return 0
+    console.section("工作区快照 · %s" % workspace)
+    console.detail("最多保留 %d 份，回滚：chxhx snapshot restore 1" % SNAPSHOT_KEEP, indent=2)
+    for index, row in enumerate(rows, 1):
+        console.detail("%d. %-28s %-14s %s · %d 个文件 · %s" % (
+            index, row["id"], row["label"] or "-", row["created"],
+            row["file_count"], human_bytes(row["total_bytes"]),
+        ), indent=2)
+    return 0
+
+
 def cmd_paths(args, cfg, console):
     console.section("ChxHx 存储目录")
     for label, path in (
         ("根目录", home()), ("程序", app_dir()), ("配置", config_path()),
         ("工作区", workspace_dir()), ("当前目录", Path.cwd()),
         ("应用项目", projects_dir()), ("素材", materials_dir()),
-        ("日志", logs_dir()), ("会话", sessions_dir()), ("缓存", cache_dir()),
-        ("调试签名", keystore_path()),
+        ("日志", logs_dir()), ("会话", sessions_dir()), ("快照", snapshots_dir()),
+        ("缓存", cache_dir()), ("调试签名", keystore_path()),
     ):
         console.detail("%-8s %s" % (label, path), indent=2)
     return 0
@@ -620,6 +750,11 @@ def cmd_doctor(args, cfg, console, req):
         ok = False
     console.detail("配置：%s" % config_path(), indent=2)
     console.detail("API Key：%s" % cfg.masked_key(), indent=2)
+    console.detail("安全模式：%s · 联网：%s · 自动快照：%s" % (
+        "开启（额外消耗额度）" if cfg.safe_mode else "关闭",
+        "开启" if cfg.web_access else "关闭",
+        "开启" if cfg.auto_snapshot else "关闭",
+    ), indent=2)
     if not cfg.api_key:
         console.warn("未配置 API Key；运行 chxhx setup。")
     for command, package, reason in (
@@ -793,7 +928,7 @@ def cmd_chat(args, cfg, console, req):
     console.detail("工作区：%s" % workspace, indent=2)
     console.detail("模式：%s" % ("应用制作" if mode == "app" else "通用编程"), indent=2)
     console.detail("会话：%s" % session.id, indent=2)
-    console.detail("命令：/exit /help /run <cmd> /test /diff /materials /balance /validate /apk /serve /clear", indent=2)
+    console.detail("命令：/exit /help /run <cmd> /test /diff /materials /balance /validate /apk /serve /snapshot /rollback /clear", indent=2)
     while True:
         try:
             text = input("\n你> ").strip()
@@ -805,7 +940,7 @@ def cmd_chat(args, cfg, console, req):
         if text in ("/exit", "/quit", "exit", "quit"):
             return 0
         if text == "/help":
-            console.detail("直接输入需求让 Agent 修改；/run /test /diff /materials /balance /validate /apk /serve /clear /exit", indent=2)
+            console.detail("直接输入需求让 Agent 修改；/run /test /diff /materials /balance /validate /apk /serve /snapshot /rollback /clear /exit", indent=2)
             continue
         if text == "/clear":
             session = new_session(workspace, mode, title="ChxHx 会话")
@@ -849,6 +984,29 @@ def cmd_chat(args, cfg, console, req):
                 console.detail(bundle.summary(), indent=2)
             except Exception as exc:
                 console.error(str(exc))
+            continue
+        if text == "/snapshot":
+            _print_snapshots(workspace, console)
+            continue
+        if text.startswith("/rollback"):
+            parts = text.split()
+            target = parts[1] if len(parts) > 1 else None
+            row = resolve_snapshot(workspace, target)
+            if not row:
+                console.error("没有快照可用。")
+                continue
+            if not console.confirm(
+                "把 %s 覆盖回快照 %s？快照之后新建的文件会被删除。" % (workspace, row["id"]),
+                default=False,
+            ):
+                console.info("已取消。")
+                continue
+            restored = restore_snapshot(workspace, row["id"])
+            if not restored.get("ok"):
+                console.error(restored.get("reason") or "回滚失败。")
+                continue
+            console.ok("已回滚到 %s：覆盖 %d 个文件，删除 %d 个新增文件。" % (
+                restored["snapshot"], restored.get("restored", 0), len(restored.get("removed") or [])))
             continue
         if text == "/balance":
             try:
@@ -924,6 +1082,7 @@ def main(argv=None):
         "run": cmd_run,
         "materials": cmd_materials,
         "sessions": cmd_sessions,
+        "snapshot": cmd_snapshot,
         "init": cmd_init,
         "doctor": cmd_doctor,
     }
@@ -941,7 +1100,7 @@ def main(argv=None):
         handler = handlers.get(args.command)
         if not handler:
             parser.error("未知命令：%s" % args.command)
-        if args.command in ("setup", "config", "sessions", "balance"):
+        if args.command in ("setup", "config", "sessions", "balance", "snapshot"):
             return handler(args, cfg, console)
         return handler(args, cfg, console, req)
     except KeyboardInterrupt:

@@ -22,16 +22,46 @@ export CHXHX_HOME="$HOME/.local/share/chxhx"
 - 你的任务/问题；
 - 工作区文件树、相关文件内容、Git 状态/diff；
 - `materials/` 中的文本、Office/PDF 提取文本、图片；
-- 工具执行结果（可能包含代码、路径、命令输出）。
+- 工具执行结果（可能包含代码、路径、命令输出）；
+- 开启安全模式（`safe_mode`）时，每次工具调用的 `{工具名, 参数, reason}` 会额外发一次审查请求；
+- 开启联网（`web_access`）时，搜索词会发给 DuckDuckGo，抓取的页面内容会进入上下文。
 
 不会自动上传整个工作区；但模型可能通过工具读取它认为相关的文件。**不要在工作区放无权上传的密钥、个人信息或商业秘密。**
 
+## 工作区快照（1.0.3）
+
+- 快照存放在 `<存储根>/state/snapshots/`，和 `config.json`、`sessions/`、`logs/` 一样属于
+  **模型不可读**的路径：文件工具只能访问工作区，shell 的路径检查会把整棵 `state/` 判为敏感路径，
+  Agent 也没有任何快照相关工具。回滚只能由你在命令行执行 `chxhx snapshot restore`。
+- 快照是工作区的历史副本，**会包含你当时工作区里的所有文件**（含 `.env` 之类，如果在工作区里），
+  比当前工作区多留存 3 份历史。位于 `/storage/emulated/0` 时其它有存储权限的应用可能可读；
+  在意的话请把 `CHXHX_HOME` 放到应用私有目录（见上文），或 `chxhx snapshot clear`。
+- 实现是纯本地文件复制（`shutil.copy2` + `os.replace`），不调用 Git，不上传任何数据。
+
+## 联网（1.0.3，默认关闭）
+
+- `web_access=false`（默认）时，`web_search` / `web_fetch` 不出现在工具列表，硬编调用也会被拒绝。
+- 打开后：只允许 http/https；拒绝 localhost、内网/保留地址、`*.local`、带账号密码的 URL；
+  抓取有超时（25s/30s）与 2MB 上限，正文会被标注为“不可信外部内容”。
+- 搜索使用 DuckDuckGo 的公开 HTML 端点，会把查询词发给它；抓取的 URL 会发给目标站点。
+- **已知边界**：`urllib` 会自动跟随 302，重定向到内网地址的请求在校验最终 URL 之前就已发出
+  （事后拒绝）。详见 1.0.3 的漏洞复审记录。
+
+## 安全模式（1.0.3，默认关闭）
+
+- 开启后，每次工具调用会额外发一次小请求，由第二个 Agent 审查 `reason` 与参数是否越权
+  ——**会额外消耗额度**，且审查请求里会带上工具参数原文。
+- 这是加固层，不是保证：没有 `reason`、审查失败、`finish`/`update_plan` 都会跳过审查。
+  高风险场景仍应人工确认。
+
 ## 命令执行
 
-- `run_command` 使用真实 shell，不是沙箱。
+- `run_command` 使用真实 shell，不是沙箱。只读模式可用
 - `rm -rf`、安装依赖、`git push`、`chmod`、`ssh` 等会请求 y/N。
 - `sudo`、`su`、`mkfs`、`dd if=`、`shutdown` 等被阻止。
 - 只读模式（`ask`/`review`）限制为读取/搜索/只读 Git/测试，但仍会执行测试命令。
+  注意：`pytest` / `python -m unittest` / `npm test` 会**执行仓库里的代码**（`conftest.py`、
+  `scripts.test`），因此只读模式不是执行隔离——不要用它去“安全地”跑不可信仓库的测试。
 
 ### 只读模式的路径边界
 
@@ -46,7 +76,7 @@ export CHXHX_HOME="$HOME/.local/share/chxhx"
 
 任何模式（含 `do`/`fix`/`chat`）都不允许 shell 或 `read_file` 读取以下内容：
 
-- ChxHx 的 `config.json`、`debug.keystore`、`sessions/`、`logs/`、`state/`；
+- ChxHx 的 `config.json`、`debug.keystore`、`sessions/`、`logs/`、`state/`（含工作区快照）；
 - `~/.config`、`~/.ssh`、`~/.gnupg`、`~/.netrc`、`~/.termux`；
 - `.env`、`.netrc`、`id_rsa`、`*.keystore`、`*.jks`、`*.p12`、`*.pfx`、`*.kdbx` 等密钥/凭据文件。
 

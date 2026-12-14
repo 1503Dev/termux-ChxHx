@@ -138,6 +138,11 @@ def state_dir():
     return home() / "state"
 
 
+def snapshots_dir():
+    """工作区快照根目录（与 config/sessions/logs 同级，模型不可读）。"""
+    return home() / "state" / "snapshots"
+
+
 def legacy_dir():
     return home() / "legacy"
 
@@ -154,6 +159,7 @@ def ensure_layout():
         "cache": cache_dir(),
         "state": state_dir(),
         "backups": state_dir() / "backups",
+        "snapshots": snapshots_dir(),
         "legacy": legacy_dir(),
         "config_parent": config_path().parent,
     }

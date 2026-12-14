@@ -1,7 +1,5 @@
 """DeepSeek Chat Completions 客户端（仅用 Python 标准库）。
 
-DeepSeek 的 Chat Completions 与 OpenAI 兼容，也支持 function/tool calling。
-这里不依赖 openai SDK，方便在 Termux 上零依赖安装。
 """
 
 import json

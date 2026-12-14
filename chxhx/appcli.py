@@ -1,6 +1,6 @@
 """ChxHx 的应用制作 / 预览 / APK 命令。
 
-这部分把 AppForge 的“从想法到 APK”能力接回 ChxHx；
+来自AppForge；
 通用编程命令仍在 cli.py。
 """
 
