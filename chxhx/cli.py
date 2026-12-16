@@ -28,12 +28,15 @@ from .snapshot import (
 from .storage import (
     allowed_workspace_roots,
     app_dir,
+    backups_dir,
     cache_dir,
+    clear_backups,
     config_path,
     ensure_allowed_workspace,
     ensure_layout,
     home,
     keystore_path,
+    list_backups,
     logs_dir,
     materials_dir,
     projects_dir,
@@ -128,6 +131,15 @@ HELP = {
             "chxhx snapshot create           # 立刻给当前工作区拍一份",
             "chxhx snapshot restore 1        # 回到最近一份（快照之后新建的文件会被删除）",
             "chxhx snapshot restore 2 --yes  # 回到上一份，跳过确认",
+        ],
+    ),
+    "backup": (
+        "chxhx backup [list|clear] [--yes]",
+        "查看或一键清除 backups 目录里的文件备份（写文件前的自动备份）。",
+        [
+            "chxhx backup            # 查看备份列表",
+            "chxhx backup clear      # 清除全部文件备份（会确认）",
+            "chxhx backup clear --yes",
         ],
     ),
     "balance": (
@@ -227,6 +239,10 @@ def build_parser():
     p.add_argument("--workspace", default=".")
     p.add_argument("--yes", action="store_true", help="跳过确认")
     p.add_argument("--keep", nargs="*", default=[], help="回滚时保留的相对路径")
+
+    p = sub.add_parser("backup", help="文件备份：查看/清除")
+    p.add_argument("action", nargs="?", default="list", choices=["list", "clear"])
+    p.add_argument("--yes", action="store_true", help="跳过确认")
 
     p = sub.add_parser("balance", help="查询 DeepSeek 账户余额")
     p.add_argument("--json", action="store_true")
@@ -622,6 +638,38 @@ def _print_snapshots(workspace, console):
     return 0
 
 
+def cmd_backup(args, cfg, console):
+    """文件备份管理：list / clear。"""
+    action = getattr(args, "action", "list") or "list"
+    if action == "clear":
+        rows = list_backups()
+        if not rows:
+            console.info("backups 目录已经是空的：%s" % backups_dir())
+            return 0
+        total = sum(row["size"] for row in rows)
+        if not (getattr(args, "yes", False) or console.confirm(
+            "清除 %s 里的 %d 个文件备份（%s）？此操作不可恢复。" % (
+                backups_dir(), len(rows), human_bytes(total)),
+            default=False,
+        )):
+            console.info("已取消。")
+            return 0
+        count, freed = clear_backups()
+        console.ok("已清除 %d 个文件备份，释放 %s。" % (count, human_bytes(freed)))
+        return 0
+    rows = list_backups()
+    if not rows:
+        console.info("没有文件备份。备份目录：%s" % backups_dir())
+        return 0
+    console.section("文件备份 · %s" % backups_dir())
+    for row in rows[:40]:
+        console.detail("%-40s %s" % (row["name"], human_bytes(row["size"])), indent=2)
+    if len(rows) > 40:
+        console.detail("…… 共 %d 个" % len(rows), indent=2)
+    console.detail("清除全部：chxhx backup clear", indent=2)
+    return 0
+
+
 def cmd_paths(args, cfg, console):
     console.section("ChxHx 存储目录")
     for label, path in (
@@ -831,6 +879,13 @@ def cmd_test(args, cfg, console, req):
     return 0 if "退出码：0" in result else 1
 
 
+def _report_saved_session(console, exc):
+    """ApiError 中断时，本轮上下文已经落盘；提示用户怎么续上。"""
+    session_id = getattr(exc, "session_id", "")
+    if session_id:
+        console.detail("本轮上下文已保存，继续：chxhx chat --resume %s" % session_id, indent=2)
+
+
 def _run_task(args, cfg, console, req, mode, task, read_only=False, session=None, max_steps=None):
     workspace = ensure_allowed_workspace(_workspace(args.workspace))
     workspace.mkdir(parents=True, exist_ok=True)
@@ -849,6 +904,7 @@ def _run_task(args, cfg, console, req, mode, task, read_only=False, session=None
         )
     except (AgentError, ApiError) as exc:
         console.error(str(exc))
+        _report_saved_session(console, exc)
         return 1, None
     _print_agent_result(console, result)
     return (0 if result.ok else 1), result
@@ -875,6 +931,7 @@ def cmd_ask(args, cfg, console, req):
         )
     except (AgentError, ApiError) as exc:
         console.error(str(exc))
+        _report_saved_session(console, exc)
         return 1
     console.section("回答")
     console.detail(result.summary or "（没有回答）", indent=2)
@@ -899,6 +956,7 @@ def cmd_review(args, cfg, console, req):
         )
     except (AgentError, ApiError) as exc:
         console.error(str(exc))
+        _report_saved_session(console, exc)
         return 1
     console.section("审查结果")
     console.detail(result.summary or "（无结果）", indent=2)
@@ -1025,6 +1083,9 @@ def cmd_chat(args, cfg, console, req):
             )
         except (AgentError, ApiError) as exc:
             console.error(str(exc))
+            _report_saved_session(console, exc)
+            # 本轮上下文已落盘：重新载入会话，下一轮继续时不会丢
+            session = load_session(getattr(exc, "session_id", "") or session.id) or session
             continue
         session = load_session(result.session_id) or session
         _print_agent_result(console, result)
@@ -1083,6 +1144,7 @@ def main(argv=None):
         "materials": cmd_materials,
         "sessions": cmd_sessions,
         "snapshot": cmd_snapshot,
+        "backup": cmd_backup,
         "init": cmd_init,
         "doctor": cmd_doctor,
     }
@@ -1100,7 +1162,7 @@ def main(argv=None):
         handler = handlers.get(args.command)
         if not handler:
             parser.error("未知命令：%s" % args.command)
-        if args.command in ("setup", "config", "sessions", "balance", "snapshot"):
+        if args.command in ("setup", "config", "sessions", "balance", "snapshot", "backup"):
             return handler(args, cfg, console)
         return handler(args, cfg, console, req)
     except KeyboardInterrupt:

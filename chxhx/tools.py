@@ -64,7 +64,12 @@ READONLY_DENY = [
     (r"\bprintenv\b", "printenv"),
     (r"\b-tee\w*\b", "tee"),
     (r"(?<![-\w])(?:-exec\w*|-ok\w*|-delete|-fprint\w*|-fls)", "find 的执行/写文件动作"),
-    (r"(?<![0-9&>])>{1,2}(?!&)", "输出重定向"),
+    # 写重定向：>、>>、1>、2>、&>、&>>、>|（clobber）、<>、1>> 等
+    # 注意不能误伤 2>&1 / >&2 这类 fd 复制（它们不写文件）
+    (r"(?:^|[^0-9&>])[0-9]*>>?(?!&)", "输出重定向"),
+    (r"&>>?", "输出重定向 &>"),
+    (r">\|", "输出重定向 >|"),
+    (r"<>", "读写重定向 <>"),
 ]
 
 # 任何模式都不允许 shell 读取的敏感文件名（私钥、环境变量文件等）
@@ -357,6 +362,47 @@ def tool_find_files(ctx, args):
     return "\n".join(results) if results else "没有匹配 %s 的文件。" % pattern
 
 
+# 子进程（shell / git hook / 测试）一律不能拿到的环境变量
+SECRET_ENV_NAMES = (
+    "DEEPSEEK_API_KEY",
+    "CHXHX_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "API_KEY",
+    "CHXHX_CONFIG",
+)
+SECRET_ENV_PREFIXES = ("CHXHX_API", "DEEPSEEK_API", "OPENAI_API", "ANTHROPIC_API")
+
+
+def _child_env(ctx=None, extra=None):
+    """构造子进程环境：继承 PATH/HOME 等，但剥掉所有密钥类变量。
+
+    git hook、测试脚本、shell 命令都是子进程；如果继承完整环境变量，
+    一个恶意 hook 就能把 API Key 读走。这里统一清洗。
+    """
+    env = os.environ.copy()
+    for name in list(env):
+        upper = name.upper()
+        if upper in SECRET_ENV_NAMES or upper.startswith(SECRET_ENV_PREFIXES):
+            env.pop(name, None)
+    api_key = str(getattr(getattr(ctx, "config", None), "api_key", "") or "").strip()
+    if api_key:
+        for name in list(env):
+            if env.get(name) == api_key:
+                env.pop(name, None)
+    if ctx is not None:
+        env["CHXHX_WORKSPACE"] = str(ctx.workspace)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _git_env(ctx=None):
+    """git 子进程环境：在清洗后的基础上禁用交互式凭据提示。"""
+    return _child_env(ctx, {"GIT_TERMINAL_PROMPT": "0"})
+
+
 def _capture(args, cwd, timeout, env, limit=MAX_OUTPUT):
     proc = subprocess.Popen(args, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     def drain(stream):
@@ -547,11 +593,25 @@ def _check_readonly_command(ctx, command):
                 _error("只读模式只允许 cd 到工作区内已存在的目录：%s" % segment)
 
 
+def _strip_redirects(command):
+    """把重定向片段从命令里摘掉，避免把重定向目标当成命令参数。
+
+    只读模式已经禁止写重定向，这里主要服务于非只读模式的路径检查：
+    ``cat a.txt > out.txt`` 里的 ``out.txt`` 是写入目标，不该按“读取路径”校验。
+    """
+    text = re.sub(r"(?:^|[^0-9&>])[0-9]*>>?(?!&)\s*[^\s;&|]+", " ", command)
+    text = re.sub(r"&>>?\s*[^\s;&|]+", " ", text)
+    text = re.sub(r">\|?\s*[^\s;&|]+", " ", text)
+    text = re.sub(r"<>\s*[^\s;&|]+", " ", text)
+    text = re.sub(r"[0-9]*>&[0-9-]+", " ", text)
+    return text
+
+
 def _check_command_paths(ctx, command):
     """拒绝读取敏感文件；只读模式下把路径参数限制在工作区根目录内。"""
     roots = _command_roots(ctx)
     sensitive = _sensitive_paths()
-    for raw in _command_path_tokens(command):
+    for raw in _command_path_tokens(_strip_redirects(command)):
         target = _resolve_command_target(ctx, raw)
         if target is None:
             if ctx.read_only:
@@ -609,10 +669,7 @@ def tool_run_command(ctx, args):
                 _error("用户拒绝执行该命令。")
             break
     timeout = max(1, min(600, int(args.get("timeout", 120) or 120)))
-    env = os.environ.copy()
-    env["CHXHX_WORKSPACE"] = str(ctx.workspace)
-    env.pop("DEEPSEEK_API_KEY", None)
-    env.pop("CHXHX_API_KEY", None)
+    env = _child_env(ctx)
     started = time.time()
     if os.name == "nt":
         argv = ["cmd.exe", "/c", command]
@@ -684,11 +741,11 @@ def tool_git_commit(ctx, args):
     if not ctx.ask("创建 Git 提交？\n  %s" % message.strip(), default=False):
         _error("用户拒绝提交。")
     if add_all:
-        code, out, err, _ = _capture(["git", "add", "-A"], ctx.workspace, 30, os.environ.copy())
+        code, out, err, _ = _capture(["git", "add", "-A"], ctx.workspace, 30, _git_env(ctx))
         if code != 0:
             _error("git add 失败：%s" % (err or out))
     code, out, err, _ = _capture(
-        ["git", "commit", "-m", message.strip()], ctx.workspace, 120, os.environ.copy()
+        ["git", "commit", "-m", message.strip()], ctx.workspace, 120, _git_env(ctx)
     )
     result = "退出码：%d\n" % code
     if out:
@@ -783,7 +840,7 @@ def tool_finish(ctx, args):
             return "应用校验未通过，不能结束。请修复后再次 finish。\n" + detail[:12000]
     # 检查空白错误
     if git_available(ctx.workspace):
-        code, out, err, _ = _capture(["git", "diff", "--check"], ctx.workspace, 30, os.environ.copy())
+        code, out, err, _ = _capture(["git", "diff", "--check"], ctx.workspace, 30, _git_env(ctx))
         if code != 0:
             return "Git diff --check 未通过，不能结束：\n%s" % (out or err)
     # 自动测试（如果检测到测试）

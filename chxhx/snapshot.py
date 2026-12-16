@@ -4,8 +4,10 @@
 
 import hashlib
 import os
+import re
 import shutil
 import time
+import unicodedata
 from pathlib import Path
 
 from .storage import snapshots_dir
@@ -53,10 +55,20 @@ def _walk(workspace):
 
 
 def workspace_key(workspace):
-    """同一份快照目录只属于一个工作区：名字 + 路径哈希，避免同名工作区互相覆盖。"""
+    """同一份快照目录只属于一个工作区：名字 + 路径哈希，避免同名工作区互相覆盖。
+
+    注意：这里不能用 slugify()——纯中文（非 ASCII）目录名会被 slugify 回退成
+    ``workspace-<当前时间戳>``，导致快照目录键每秒都在变，回滚找不到旧快照、
+    快照目录无限堆积。这里改成“ASCII 名 + 路径哈希”，中文名直接省略前缀。
+    """
     resolved = str(Path(workspace).resolve())
     digest = hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:8]
-    return "%s-%s" % (slugify(Path(resolved).name or "workspace", "workspace"), digest)
+    name = Path(resolved).name or "workspace"
+    ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+    ascii_name = re.sub(r"[^a-zA-Z0-9]+", "-", ascii_name).strip("-").lower()
+    if not ascii_name:
+        ascii_name = "workspace"
+    return "%s-%s" % (ascii_name[:32], digest)
 
 
 def workspace_snapshots_dir(workspace):
@@ -83,12 +95,51 @@ def _snapshot_dirs(workspace):
     return dirs
 
 
+def _orphan_dirs(workspace):
+    """没有 manifest.json 的快照目录：创建中断留下的垃圾。"""
+    base = workspace_snapshots_dir(workspace)
+    if not base.exists():
+        return []
+    orphans = []
+    for child in base.iterdir():
+        if not child.is_dir():
+            continue
+        if (child / "manifest.json").exists():
+            continue
+        orphans.append(child)
+    return orphans
+
+
+def cleanup_orphans(workspace, max_age=0):
+    """删除没有 manifest.json 的孤儿快照目录，返回被删除的目录名列表。
+
+    ``max_age`` 秒内刚创建的目录先留着（可能正在写入），默认 0 表示立刻清理。
+    """
+    removed = []
+    now = time.time()
+    for child in _orphan_dirs(workspace):
+        try:
+            if max_age and (now - child.stat().st_mtime) < max_age:
+                continue
+            shutil.rmtree(str(child))
+            removed.append(child.name)
+        except OSError:
+            continue
+    return removed
+
+
 def create_snapshot(workspace, label="auto", keep=SNAPSHOT_KEEP):
-    """给工作区拍一份快照，返回 manifest dict；工作区为空时也返回占位信息。"""
+    """给工作区拍一份快照，返回 manifest dict；工作区为空时也返回占位信息。
+
+    创建过程是“先写 files/，最后写 manifest.json”。如果中途被打断（Ctrl-C、
+    断电、磁盘满），会留下没有 manifest 的目录；这里用 try/except 兜底删除，
+    并在每次创建前顺手清理历史孤儿目录。
+    """
     workspace = Path(workspace).resolve()
     if not workspace.exists():
         return {"ok": False, "reason": "工作区不存在：%s" % workspace, "files": []}
     base = ensure_dir(workspace_snapshots_dir(workspace))
+    cleanup_orphans(workspace)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     snapshot_id = "%s-%s" % (stamp, slugify(label, "snap"))
     target = base / snapshot_id
@@ -97,44 +148,52 @@ def create_snapshot(workspace, label="auto", keep=SNAPSHOT_KEEP):
         suffix += 1
         target = base / ("%s-%02d" % (snapshot_id, suffix))
     snapshot_id = target.name
-    files_dir = ensure_dir(target / "files")
-    entries = []
-    total = 0
-    skipped = []
-    for path, rel in _walk(workspace):
+    try:
+        files_dir = ensure_dir(target / "files")
+        entries = []
+        total = 0
+        skipped = []
+        for path, rel in _walk(workspace):
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            if size > MAX_FILE_BYTES:
+                skipped.append("%s（%d 字节，超过单文件上限）" % (rel.as_posix(), size))
+                continue
+            if len(entries) >= MAX_FILES:
+                skipped.append("文件数超过 %d，剩余文件未纳入快照" % MAX_FILES)
+                break
+            if total + size > MAX_TOTAL_BYTES:
+                skipped.append("总量超过 %d MB，剩余文件未纳入快照" % (MAX_TOTAL_BYTES // (1024 * 1024)))
+                break
+            dest = files_dir / rel
+            try:
+                ensure_dir(dest.parent)
+                shutil.copy2(str(path), str(dest))
+            except OSError as exc:
+                skipped.append("%s（复制失败：%s）" % (rel.as_posix(), exc))
+                continue
+            entries.append({"path": rel.as_posix(), "size": size, "sha256": _sha256(dest)})
+            total += size
+        meta = {
+            "id": snapshot_id,
+            "workspace": str(workspace),
+            "label": str(label or "auto"),
+            "created": now_iso(),
+            "files": entries,
+            "file_count": len(entries),
+            "total_bytes": total,
+            "skipped": skipped[:40],
+        }
+        write_json(target / "manifest.json", meta)
+    except BaseException:
+        # 中断/异常：删掉半成品目录，避免留下没有 manifest 的孤儿
         try:
-            size = path.stat().st_size
+            shutil.rmtree(str(target))
         except OSError:
-            continue
-        if size > MAX_FILE_BYTES:
-            skipped.append("%s（%d 字节，超过单文件上限）" % (rel.as_posix(), size))
-            continue
-        if len(entries) >= MAX_FILES:
-            skipped.append("文件数超过 %d，剩余文件未纳入快照" % MAX_FILES)
-            break
-        if total + size > MAX_TOTAL_BYTES:
-            skipped.append("总量超过 %d MB，剩余文件未纳入快照" % (MAX_TOTAL_BYTES // (1024 * 1024)))
-            break
-        dest = files_dir / rel
-        try:
-            ensure_dir(dest.parent)
-            shutil.copy2(str(path), str(dest))
-        except OSError as exc:
-            skipped.append("%s（复制失败：%s）" % (rel.as_posix(), exc))
-            continue
-        entries.append({"path": rel.as_posix(), "size": size, "sha256": _sha256(dest)})
-        total += size
-    meta = {
-        "id": snapshot_id,
-        "workspace": str(workspace),
-        "label": str(label or "auto"),
-        "created": now_iso(),
-        "files": entries,
-        "file_count": len(entries),
-        "total_bytes": total,
-        "skipped": skipped[:40],
-    }
-    write_json(target / "manifest.json", meta)
+            pass
+        raise
     _prune(workspace, keep)
     return dict(meta, ok=True, path=str(target))
 
@@ -148,6 +207,8 @@ def _prune(workspace, keep=SNAPSHOT_KEEP):
             removed.append(old.name)
         except OSError:
             continue
+    # 顺手清掉孤儿目录（没有 manifest 的半成品）
+    removed.extend(cleanup_orphans(workspace))
     return removed
 
 
@@ -199,6 +260,8 @@ def restore_snapshot(workspace, identifier=None, keep_extra=None, extra_paths=()
 
     - 快照里的文件按原路径覆盖写回；
     - 快照之后新建的文件会被删除（真正的“回到那一刻”）；
+    - 快照时就在、但因为超过大小/数量上限而没进快照的文件**不会被删除**，
+      否则回滚会永久丢掉这些文件（数据丢失）；
     - ``keep_extra`` 里的相对路径（例如刚生成的新文件）可以选择保留。
     返回统计 dict。
     """
@@ -211,11 +274,17 @@ def restore_snapshot(workspace, identifier=None, keep_extra=None, extra_paths=()
     snapshot_paths = {entry.get("path") for entry in (manifest.get("files") or []) if entry.get("path")}
     keep_set = set(keep_extra or ())
     keep_set.update(str(item) for item in extra_paths)
+    # 快照时存在但没进快照的文件（skipped 里记录了路径），回滚时必须保留
+    skipped_paths = _skipped_paths(manifest)
 
     current = _current_files(workspace)
     removed = []
+    kept = []
     for rel, path in sorted(current.items(), reverse=True):
         if rel in snapshot_paths or rel in keep_set:
+            continue
+        if rel in skipped_paths:
+            kept.append(rel)
             continue
         try:
             path.unlink()
@@ -251,8 +320,23 @@ def restore_snapshot(workspace, identifier=None, keep_extra=None, extra_paths=()
         "created": row["created"],
         "restored": restored,
         "removed": removed,
+        "kept": kept,
         "failed": failed,
     }
+
+
+def _skipped_paths(manifest):
+    """从 manifest.skipped 里还原“快照时存在但没进快照”的相对路径。"""
+    paths = set()
+    for item in manifest.get("skipped") or []:
+        text = str(item or "")
+        if not text:
+            continue
+        # 记录格式： "<相对路径>（<原因>）"
+        head = text.split("（", 1)[0].strip()
+        if head and not head.startswith("文件数超过") and not head.startswith("总量超过"):
+            paths.add(head.replace("\\", "/"))
+    return paths
 
 
 def _drop_empty_dirs(workspace):

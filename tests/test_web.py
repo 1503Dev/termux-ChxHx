@@ -118,6 +118,122 @@ class WebFetchTests(unittest.TestCase):
         self.assertIn("搜索失败", str(ctx.exception))
 
 
+class RedirectTests(unittest.TestCase):
+    """重定向目标必须逐跳复核，不能先请求再校验（漏洞2）。"""
+
+    def test_redirect_to_private_is_blocked_before_request(self):
+        import threading
+        import http.server
+        import socketserver
+
+        hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:1/secret")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    body = b"<html><body>ok</body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 首跳放行（模拟公网域名解析到本机），第二跳必须被拦
+            with mock.patch.object(web, "check_url", side_effect=lambda u: (u, "127.0.0.1")), \
+                 mock.patch.object(web, "_assert_resolved_public", return_value=None):
+                with self.assertRaises(ToolError) as ctx:
+                    web.http_get("http://127.0.0.1:%d/redir" % port, timeout=5)
+            self.assertIn("内网", str(ctx.exception))
+            # 关键：内网目标一次都没被请求过（不是盲 SSRF）
+            self.assertEqual(hits, ["/redir"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_redirect_to_public_is_followed(self):
+        import threading
+        import http.server
+        import socketserver
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "/final")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    body = b"<html><body>final</body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with mock.patch.object(web, "check_url", side_effect=lambda u: (u, "127.0.0.1")), \
+                 mock.patch.object(web, "_assert_resolved_public", return_value=None), \
+                 mock.patch.object(web, "_assert_public_target", side_effect=lambda u: (u, "127.0.0.1")):
+                final_url, content_type, text = web.http_get(
+                    "http://127.0.0.1:%d/redir" % port, timeout=5)
+            self.assertTrue(final_url.endswith("/final"))
+            self.assertIn("final", text)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_too_many_redirects(self):
+        import threading
+        import http.server
+        import socketserver
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "/loop")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with mock.patch.object(web, "check_url", side_effect=lambda u: (u, "127.0.0.1")), \
+                 mock.patch.object(web, "_assert_resolved_public", return_value=None), \
+                 mock.patch.object(web, "_assert_public_target", side_effect=lambda u: (u, "127.0.0.1")):
+                with self.assertRaises(ToolError) as ctx:
+                    web.http_get("http://127.0.0.1:%d/loop" % port, timeout=5, max_redirects=2)
+            self.assertIn("重定向次数过多", str(ctx.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 class WebToolGateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = make_temp("chxhx-web-")

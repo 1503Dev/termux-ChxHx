@@ -195,7 +195,7 @@ def backup_file(path):
     try:
         if path.stat().st_size > 5 * 1024 * 1024:
             return None
-        backup_dir = state_dir() / "backups"
+        backup_dir = backups_dir()
         ensure_dir(backup_dir)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         name = path.name
@@ -214,6 +214,49 @@ def backup_file(path):
 
 def session_path(session_id):
     return sessions_dir() / ("%s.json" % slugify(session_id, "session"))
+
+
+def backups_dir():
+    """文件备份目录（写文件前的自动备份）。"""
+    return state_dir() / "backups"
+
+
+def list_backups():
+    """列出 backups 目录里的备份文件，按时间倒序。"""
+    base = backups_dir()
+    if not base.exists():
+        return []
+    rows = []
+    for child in base.iterdir():
+        if not child.is_file():
+            continue
+        try:
+            stat = child.stat()
+        except OSError:
+            continue
+        rows.append({"name": child.name, "path": child, "size": stat.st_size, "mtime": stat.st_mtime})
+    rows.sort(key=lambda row: (row["mtime"], row["name"]), reverse=True)
+    return rows
+
+
+def clear_backups():
+    """一键清除 backups 里的全部文件备份，返回 (删除数量, 释放字节数)。"""
+    base = backups_dir()
+    if not base.exists():
+        return 0, 0
+    count = 0
+    freed = 0
+    for child in base.iterdir():
+        try:
+            if child.is_dir():
+                shutil.rmtree(str(child))
+            else:
+                freed += child.stat().st_size
+                child.unlink()
+            count += 1
+        except OSError:
+            continue
+    return count, freed
 
 
 def default_workspace():

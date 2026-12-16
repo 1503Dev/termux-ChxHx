@@ -23,7 +23,7 @@ from .sessions import sanitize_messages, save_session
 from .snapshot import create_snapshot
 from .storage import ensure_layout, logs_dir
 from .tools import READONLY_TOOLS, TOOL_SCHEMAS, WEB_TOOLS, ToolContext, execute_tool
-from .ui import Console, Spinner
+from .ui import Console, Progress, Spinner
 from .utils import ensure_dir, human_duration, is_relative_to, now_iso, truncate
 from .validator import validate_project
 
@@ -134,6 +134,32 @@ def _tool_label(name, args):
     return name
 
 
+def _format_metrics(elapsed, usage):
+    """把一次模型调用的延迟和吞吐格式化成一行。"""
+    usage = usage or {}
+    completion = int(usage.get("completion_tokens", 0) or 0)
+    total = int(usage.get("total_tokens", 0) or 0)
+    parts = ["延迟 %.2fs" % elapsed]
+    if completion:
+        speed = completion / elapsed if elapsed > 0 else 0.0
+        parts.append("%.1f tok/s" % speed)
+        parts.append("输出 %d tok" % completion)
+    elif total:
+        speed = total / elapsed if elapsed > 0 else 0.0
+        parts.append("%.1f tok/s" % speed)
+        parts.append("共 %d tok" % total)
+    return " · ".join(parts)
+
+
+def _report_step_metrics(console, result, step, limit):
+    """模型调用返回后，同步展示延迟和 tok/s。"""
+    elapsed = float(getattr(result, "elapsed", 0.0) or 0.0)
+    if elapsed <= 0:
+        return
+    text = _format_metrics(elapsed, getattr(result, "usage", {}) or {})
+    console.detail("模型响应：%s" % text, indent=2)
+
+
 def _print_result(console, name, output):
     text = str(output or "")
     if text.startswith("错误"):
@@ -193,6 +219,29 @@ def _compact(messages, logger, console):
     if console:
         console.detail("上下文较大，已压缩较早输出", indent=2)
     return head + [note] + compacted + tail
+
+
+def _history_has_materials(history, bundle):
+    """历史消息里是否已经带着同一份 materials 正文。"""
+    if not bundle or not bundle.text:
+        return False
+    marker = bundle.text.strip()
+    if not marker:
+        return False
+    # 用正文开头一段做指纹，避免整段比较
+    fingerprint = marker[:400]
+    for message in history or []:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        if isinstance(content, str) and fingerprint and fingerprint in content:
+            return True
+    return False
 
 
 def _prepare_history(history, mode, workspace):
@@ -272,10 +321,17 @@ def run_agent(
 
     context = project_context(workspace)
     if history:
+        # 续聊：materials 正文只注入一次。
+        # 以前这里既把 bundle.text 拼进 user_text，又交给 build_user_content 再拼一次，
+        # 同一份素材正文被发了两遍，白白多烧 token。
+        # 另外，历史里已经带着上一轮的 materials 正文时，本轮不再重复注入，
+        # 只给一句“素材未变”的提示（素材变了才重新注入）。
         user_text = "用户新消息：\n" + (task or "").strip()
-        if bundle.text:
-            user_text += "\n\n" + bundle.text
-        user_content = build_user_content(user_text, bundle)
+        if bundle.text and _history_has_materials(history, bundle):
+            user_text += "\n\n（materials 与上一轮相同，正文已在上下文中，不再重复发送。）"
+            user_content = user_text
+        else:
+            user_content = build_user_content(user_text, bundle)
         messages = _prepare_history(history, mode, workspace)
         messages.append({"role": "user", "content": user_content})
     else:
@@ -363,6 +419,7 @@ def run_agent(
     limit = max_steps or cfg.max_steps
     started = time.time()
     images_enabled = bool(bundle.images)
+    api_error = None
     try:
         for step in range(1, limit + 1):
             steps = step
@@ -378,6 +435,7 @@ def run_agent(
                         result = client.chat(messages, tools=tools, tool_choice="auto")
                     else:
                         raise
+            _report_step_metrics(console, result, step, limit)
             model_name = result.model or model_name
             _add_usage(used, result.usage)
             logger.event("api", {"step": step, "usage": result.usage, "finish_reason": result.finish_reason,
@@ -442,23 +500,30 @@ def run_agent(
                         })
                         logger.event("safe_block", {"tool": name, "reason": reason, "verdict": verdict.reason})
                         continue
+                tool_started = time.time()
                 output = execute_tool(ctx, name, args)
+                tool_elapsed = time.time() - tool_started
                 _print_result(console, name, output)
-                logger.event("tool", {"name": name, "arguments": args, "reason": reason, "result": output})
+                if tool_elapsed >= 0.05:
+                    console.detail("工具耗时 %.2fs" % tool_elapsed, indent=4)
+                logger.event("tool", {"name": name, "arguments": args, "reason": reason,
+                                      "result": output, "elapsed": round(tool_elapsed, 3)})
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": truncate(output, 50000)})
                 if ctx.finished:
                     break
             if ctx.finished:
                 break
     except ApiError as exc:
+        api_error = exc
         logger.event("api_error", {"error": str(exc)})
-        raise AgentError(str(exc))
     except KeyboardInterrupt:
         logger.event("interrupted", {})
         raise
     finally:
         elapsed = time.time() - started
 
+    # 无论成功、ApiError 还是中断，都把本轮上下文落盘：
+    # 否则 --resume 会丢掉这一轮已经发生的对话和工具调用。
     if session is not None:
         session.messages = sanitize_messages(messages)
         session.usage = used
@@ -469,6 +534,14 @@ def run_agent(
     else:
         session_path = None
         session_id = ""
+
+    if api_error is not None:
+        error = AgentError(str(api_error))
+        error.session_id = session_id
+        error.session_path = session_path
+        error.messages = messages
+        error.usage = used
+        raise error
 
     result = AgentResult(
         ok=bool(ctx.finished),

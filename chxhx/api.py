@@ -30,6 +30,15 @@ class ChatResult:
     raw: dict = field(default_factory=dict)
     truncated: bool = False
     model: str = ""
+    elapsed: float = 0.0
+
+    @property
+    def tokens_per_second(self):
+        """输出吞吐（completion_tokens / 延迟）。"""
+        completion = int((self.usage or {}).get("completion_tokens", 0) or 0)
+        if completion and self.elapsed > 0:
+            return completion / self.elapsed
+        return 0.0
 
     @property
     def has_tool_calls(self):
@@ -228,6 +237,11 @@ class DeepSeekClient:
                 body = exc.read().decode("utf-8", errors="replace")
             except OSError:
                 pass
+            finally:
+                try:
+                    exc.close()
+                except OSError:
+                    pass
             raise self._http_error(exc.code, body)
         except urllib.error.URLError as exc:
             reason = getattr(exc, "reason", exc)
@@ -300,10 +314,15 @@ class DeepSeekClient:
         url = self.base_url + "/chat/completions"
         thinking_retry_done = False
         attempt = 0
+        started = time.time()
         while True:
             try:
                 raw = self._request_json("POST", url, payload)
-                break
+                # 解析也放在重试循环里：_parse_response 抛出的可重试错误
+                # （例如 insufficient_system_resource）以前永远不会重试。
+                result = self._parse_response(raw)
+                result.elapsed = time.time() - started
+                return result
             except ApiError as exc:
                 # 某些兼容代理不认识 thinking 参数：去掉后重试一次
                 if (
@@ -322,21 +341,19 @@ class DeepSeekClient:
                 self.on_event("warn", "%s %s 秒后重试（%d/%d）" % (exc, delay, attempt, self.max_retries))
                 time.sleep(delay)
 
-        return self._parse_response(raw)
-
     def _parse_response(self, raw):
         if not isinstance(raw, dict):
-            raise ApiError("API 返回格式异常。")
+            raise ApiError("API 返回格式异常。", retryable=True)
         choices = raw.get("choices") or []
         if not choices:
             error = raw.get("error")
             if error:
-                raise ApiError("DeepSeek 返回错误：%s" % truncate(str(error), 600))
-            raise ApiError("DeepSeek 未返回 choices。")
+                raise ApiError("DeepSeek 返回错误：%s" % truncate(str(error), 600), retryable=True)
+            raise ApiError("DeepSeek 未返回 choices。", retryable=True)
         choice = choices[0] or {}
         message = choice.get("message") or {}
         if not isinstance(message, dict):
-            raise ApiError("DeepSeek 返回的 message 格式异常。")
+            raise ApiError("DeepSeek 返回的 message 格式异常。", retryable=True)
         finish_reason = choice.get("finish_reason") or ""
         content = message.get("content")
         if content is None:

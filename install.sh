@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ChxHx 1.0.3 · 1503Dev 开发组 · Termux 安装脚本
+# ChxHx 1.0.4 · 1503Dev 开发组 · Termux 安装脚本
 # 用法：bash install.sh [--yes] [--keep-old]
 grep -q $'\r' "$0" 2>/dev/null && sed -i 's/\r$//' "$0" && exec bash "$0" "$@" # crlf-guard
 set -euo pipefail
@@ -13,8 +13,8 @@ while [ $# -gt 0 ]; do
     --keep-old) KEEP_OLD=1 ;;
     -h|--help)
       echo "用法: bash install.sh [--yes] [--keep-old]"
-      echo "  --yes       自动确认卸载旧 AppForge 和安装 Python"
-      echo "  --keep-old  保留旧 AppForge，不卸载（仍会归档但不删除）"
+      echo "  --yes       自动确认卸载旧 ChxHx / 旧 AppForge 和安装 Python"
+      echo "  --keep-old  保留旧 ChxHx / 旧 AppForge，不卸载（仍会归档但不删除）"
       exit 0
       ;;
     *) echo "未知参数: $1" >&2; exit 2 ;;
@@ -40,7 +40,7 @@ if [ ! -d "$ROOT/chxhx" ]; then
   fail "找不到 $ROOT/chxhx，请在 ChxHx 发布包根目录运行本脚本。"
 fi
 
-say "ChxHx 1.0.3 · 1503Dev 开发组"
+say "ChxHx 1.0.4 · 1503Dev 开发组"
 say "  程序/数据目录: $CHXHX_ROOT"
 say "  启动器:        $BIN_DIR/chxhx"
 say ""
@@ -83,6 +83,61 @@ if [ -d "$ROOT/docs" ]; then
   cp -R "$ROOT/docs" "$CHXHX_ROOT/docs"
 fi
 find "$CHXHX_ROOT/app/chxhx" -type d -name "__pycache__" -prune -exec rm -rf {} + 2>/dev/null || true
+
+# 卸载手机里已安装的旧版本 ChxHx（先归档，再删除程序/启动器；数据保留）
+OLD_CHXHX_FOUND=0
+OLD_CHXHX_VERSION=""
+OLD_CHXHX_LAUNCHERS=""
+for candidate in "$BIN_DIR/chxhx" "$PREFIX/bin/chxhx" "$HOME/.local/bin/chxhx" "/usr/local/bin/chxhx" "/data/data/com.termux/files/usr/bin/chxhx"; do
+  [ -f "$candidate" ] || continue
+  case ":$OLD_CHXHX_LAUNCHERS:" in *":$candidate:"*) continue ;; esac
+  OLD_CHXHX_LAUNCHERS="$OLD_CHXHX_LAUNCHERS:$candidate"
+  OLD_CHXHX_FOUND=1
+done
+if [ -f "$CHXHX_ROOT/.install.json" ]; then
+  OLD_CHXHX_FOUND=1
+  OLD_CHXHX_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CHXHX_ROOT/.install.json" 2>/dev/null | head -n 1 || true)"
+fi
+if [ -d "$CHXHX_ROOT/app/chxhx" ]; then
+  OLD_CHXHX_FOUND=1
+fi
+if [ "$OLD_CHXHX_FOUND" -eq 1 ]; then
+  say ""
+  if [ -n "$OLD_CHXHX_VERSION" ]; then
+    say "检测到已安装的旧版本 ChxHx ${OLD_CHXHX_VERSION}。"
+  else
+    say "检测到已安装的旧版本 ChxHx。"
+  fi
+  if [ "$KEEP_OLD" -eq 0 ]; then
+    if confirm "卸载旧版本 ChxHx（保留配置/工作区/素材/会话，程序与启动器会被替换）？"; then
+      old_archive="$CHXHX_ROOT/legacy/chxhx-old-$(date +%Y%m%d-%H%M%S)"
+      mkdir -p "$old_archive" 2>/dev/null || true
+      # 归档旧程序与旧启动器，便于回退
+      if [ -d "$CHXHX_ROOT/app/chxhx" ]; then
+        cp -a "$CHXHX_ROOT/app/chxhx" "$old_archive/chxhx" 2>/dev/null || true
+      fi
+      if [ -f "$CHXHX_ROOT/.install.json" ]; then
+        cp "$CHXHX_ROOT/.install.json" "$old_archive/install.json" 2>/dev/null || true
+      fi
+      old_ifs="$IFS"
+      IFS=':'
+      for launcher in $OLD_CHXHX_LAUNCHERS; do
+        [ -n "$launcher" ] || continue
+        [ -f "$launcher" ] || continue
+        cp "$launcher" "$old_archive/$(basename "$(dirname "$launcher")")-chxhx" 2>/dev/null || true
+        rm -f "$launcher" 2>/dev/null || true
+      done
+      IFS="$old_ifs"
+      rm -rf "$CHXHX_ROOT/app/chxhx" 2>/dev/null || true
+      rm -f "$CHXHX_ROOT/.install.json" 2>/dev/null || true
+      say "旧版本 ChxHx 已卸载；归档：$old_archive"
+    else
+      say "保留旧版本 ChxHx（将直接覆盖安装）。"
+    fi
+  else
+    say "按 --keep-old 保留旧版本 ChxHx（将直接覆盖安装）。"
+  fi
+fi
 
 # 卸载旧 AppForge（先归档，再删除；保留旧数据到 legacy）
 OLD_LAUNCHER="$PREFIX/bin/appforge"
@@ -147,7 +202,7 @@ exec python3 -m chxhx "\$@"
 EOF
 chmod 755 "$BIN_DIR/chxhx"
 printf '%s\n' "$BIN_DIR" > "$CHXHX_ROOT/.bin-dir"
-printf '{"version":"1.0.3","installed_at":"%s","root":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$CHXHX_ROOT" > "$CHXHX_ROOT/.install.json"
+printf '{"version":"1.0.4","installed_at":"%s","root":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$CHXHX_ROOT" > "$CHXHX_ROOT/.install.json"
 
 say ""
 say "验证安装..."

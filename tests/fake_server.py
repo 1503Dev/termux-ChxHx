@@ -44,6 +44,13 @@ class _FakeHandler(BaseHTTPRequestHandler):
         else:
             action = actions[index]
         tool = action.get("tool")
+        if action.get("status"):
+            # 模拟 API 错误响应（例如 500 / 429）
+            self._send_json(
+                {"error": {"message": action.get("error", "fake error")}},
+                status=int(action["status"]),
+            )
+            return
         message = {"role": "assistant", "content": action.get("content", "")}
         finish_reason = "stop"
         if tool:

@@ -157,7 +157,12 @@ class Console:
 
 
 class Spinner:
-    """在等待 API 时显示耗时；非 TTY 环境只打印开始/结束。"""
+    """在等待 API 时显示耗时；非 TTY 环境只打印开始/结束。
+
+    注意：非 TTY 环境（管道、重定向、CI）下以前只打印一行“思考中…”，
+    用户看不到任何进展，看起来就像 `chxhx do` 卡死没响应。
+    现在非 TTY 也会在结束时打印耗时，并且 __exit__ 保证一定收尾。
+    """
 
     FRAMES = ["-", "\\", "|", "/"]
 
@@ -211,6 +216,52 @@ class Spinner:
         elapsed = time.time() - self._start
         if not self._tty:
             self.console.write(" 完成 (%.1fs)" % elapsed, err=True)
+        return False
+
+
+class Progress:
+    """长任务进度提示：非 TTY 下也定期打印一行，避免看起来“没响应”。
+
+    用法：
+        with Progress(console, "等待模型响应") as progress:
+            progress.tick("第 2 步")
+    """
+
+    def __init__(self, console, message="处理中", interval=15.0):
+        self.console = console
+        self.message = message
+        self.interval = max(1.0, float(interval))
+        self._stop = threading.Event()
+        self._thread = None
+        self._start = 0.0
+        self._tty = sys.stderr.isatty()
+
+    def __enter__(self):
+        self._start = time.time()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            elapsed = time.time() - self._start
+            try:
+                if self._tty:
+                    sys.stderr.write("\r\033[K  %s %s\n" % (self.message, self.console.dim("%.0fs" % elapsed)))
+                else:
+                    sys.stderr.write("  %s（已等待 %.0fs）\n" % (self.message, elapsed))
+                sys.stderr.flush()
+            except (OSError, ValueError):
+                return
+
+    def tick(self, message=None):
+        if message:
+            self.message = message
+
+    def __exit__(self, exc_type, exc, tb):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.5)
         return False
 
 

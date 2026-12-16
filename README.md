@@ -4,7 +4,7 @@
 > **AI 与隐私提示**：输出由大模型生成，可能错误；请自行审查后再使用。你选择发送的代码、materials 和问题会发送到你配置的 API 服务商；不要放入无权上传的代码、密钥、个人信息或敏感数据。
 
 
-**版本：1.0.3**
+**版本：1.0.4**
 
 ## 上一代AppForge复制黏贴过来的功能
 
@@ -34,7 +34,7 @@ chxhx improve ~/storage/emulated/0/1503Dev/ChxHx/apps/demo-ledger "增加导出 
 
 ### 1. 安装
 
-把 `ChxHx-1.0.3.zip` 传到手机，解压后进入 `ChxHx/`：
+把 `ChxHx-1.0.4.zip` 传到手机，解压后进入 `ChxHx/`：
 
 ```bash
 cd ~/storage/shared/Download/ChxHx
@@ -93,6 +93,7 @@ chxhx fix                 # 运行测试并修复
 | `chxhx materials list/add/remove/clear` | 管理素材 |
 | `chxhx sessions [list/show/latest]` | 查看/恢复会话 |
 | `chxhx snapshot [list/create/restore/clear]` | 工作区快照与覆盖回滚（最多 3 份，不依赖 Git） |
+| `chxhx backup [list/clear]` | 查看/一键清除 `state/backups/` 里的文件备份 |
 | `chxhx init [目录] [--git]` | 初始化工作区 |
 | `chxhx config` | 查看/修改配置 |
 | `chxhx balance [--json]` | 查询 DeepSeek 账户余额（不消耗 token） |
@@ -166,9 +167,9 @@ chxhx sessions list
 chxhx chat --resume s-20261205-...
 ```
 
-会话保存在 `/storage/emulated/0/1503Dev/ChxHx/sessions/`；图片 base64 不会写入会话，避免文件膨胀。
+会话保存在 `/storage/emulated/0/1503Dev/ChxHx/sessions/`；图片 base64 不会写入会话。
 
-续聊时旧会话 + 你这次输入的文字会一起发给模型（1.0.2 及更早版本会把新输入丢掉，只让模型接着旧会话自说自话，1.0.3 已修复）。
+续聊时旧会话 + 你这次输入的文字会一起发给模型
 
 ### 回滚快照
 
@@ -178,6 +179,22 @@ chxhx snapshot restore 1  # 覆盖回滚
 ```
 
 chat 里也可以直接 `/snapshot` 看快照、`/rollback 1` 回滚。
+
+### 清除文件备份
+
+```bash
+chxhx backup              # 查看 state/backups/ 里的文件备份
+chxhx backup clear        # 一键清除全部文件备份（会确认）
+chxhx backup clear --yes  # 跳过确认
+```
+
+### 模型调用指标
+
+每次模型调用返回后会同步显示延迟与吞吐，例如：
+
+```text
+  模型响应：延迟 0.18s · 109.2 tok/s · 输出 20 tok
+```
 
 ### 查询 DeepSeek 余额
 
@@ -408,22 +425,7 @@ export CHXHX_HOME="$HOME/1503Dev/ChxHx"
 
 config里面max_step自己改
 
-继续方式：
 
-```bash
-# 1. 在同一个项目/工作区继续同一会话
-chxhx chat --resume <session-id>
-
-# 2. 提高本次上限
-chxhx do "任务" --max-steps 160
-chxhx new "应用想法" --max-steps 160
-
-# 3. 永久提高默认值（最大 400）
-chxhx config --max-steps 160
-
-# 4. 应用项目从当前文件继续（新会话，但项目状态保留）
-chxhx improve 项目目录 "继续完成未完成的部分"
-```
 
 如果经常在同一步卡住，先看：
 
@@ -440,4 +442,4 @@ chxhx improve 项目目录 "继续完成未完成的部分"
 
 MIT。见 [LICENSE](LICENSE)。
 
-由 **1503Dev** 制作 · **ChxHx 1.0.3**
+由 **1503Dev** 制作 · **ChxHx 1.0.4**

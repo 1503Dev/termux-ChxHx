@@ -2,6 +2,7 @@
 
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -97,6 +98,56 @@ class SnapshotTests(unittest.TestCase):
     def test_snapshots_live_outside_workspace(self):
         create_snapshot(self.workspace)
         self.assertFalse(str(snapshots_dir()).startswith(str(self.workspace)))
+
+    def test_orphan_snapshot_dirs_are_cleaned(self):
+        """创建中断留下的无 manifest 目录会被清理（漏洞3）。"""
+        base = workspace_snapshots_dir(self.workspace)
+        base.mkdir(parents=True, exist_ok=True)
+        orphan = base / "20260101-000000-interrupted"
+        (orphan / "files").mkdir(parents=True)
+        (orphan / "files" / "half.txt").write_text("partial\n", encoding="utf-8")
+        self.assertTrue(orphan.exists())
+        meta = create_snapshot(self.workspace, label="manual")
+        self.assertTrue(meta["ok"])
+        self.assertFalse(orphan.exists(), "孤儿快照目录没有被清理")
+        self.assertEqual(len(list_snapshots(self.workspace)), 1)
+
+    def test_interrupted_create_leaves_no_orphan(self):
+        """create_snapshot 中途异常时不留半成品目录（漏洞3）。"""
+        base = workspace_snapshots_dir(self.workspace)
+        before = set(p.name for p in base.iterdir()) if base.exists() else set()
+        with mock.patch("chxhx.snapshot.write_json", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                create_snapshot(self.workspace, label="boom")
+        after = set(p.name for p in base.iterdir()) if base.exists() else set()
+        self.assertEqual(before, after, "中断后留下了孤儿目录：%s" % (after - before))
+
+    def test_restore_keeps_files_skipped_from_snapshot(self):
+        """快照时就在、但没进快照的文件，回滚不能删（漏洞7）。"""
+        big = self.workspace / "big.bin"
+        big.write_text("x" * 100, encoding="utf-8")
+        with mock.patch("chxhx.snapshot.MAX_FILE_BYTES", 10):
+            meta = create_snapshot(self.workspace, label="small-limit")
+        self.assertTrue(meta["ok"])
+        self.assertTrue(any("big.bin" in item for item in meta["skipped"]), meta["skipped"])
+        # 回滚：big.bin 没进快照，但它是快照时就存在的文件，必须保留
+        result = restore_snapshot(self.workspace, 1)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(big.exists(), "回滚删掉了快照时存在的文件")
+        self.assertIn("big.bin", result.get("kept") or [])
+
+    def test_workspace_key_is_stable_for_non_ascii(self):
+        """纯中文工作区的快照目录键必须稳定（漏洞9）。"""
+        from chxhx.snapshot import workspace_key
+
+        chinese = self.tmp / "中文工作区"
+        chinese.mkdir()
+        first = workspace_key(chinese)
+        time.sleep(1.1)
+        second = workspace_key(chinese)
+        self.assertEqual(first, second)
+        # 键里不能带时间戳（slugify 的回退值）
+        self.assertRegex(first, r"^[a-z0-9-]+-[0-9a-f]{8}$")
 
 
 class SnapshotUnreadableTests(unittest.TestCase):

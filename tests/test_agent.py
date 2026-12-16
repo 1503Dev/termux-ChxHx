@@ -102,6 +102,48 @@ class AgentTests(unittest.TestCase):
         self.assertIn("chat --resume", result.error)
         self.assertTrue((self.workspace / "only.txt").exists())
 
+    def test_api_error_still_saves_session(self):
+        """ApiError 时本轮上下文也要落盘，--resume 不能丢（漏洞5）。"""
+        from chxhx.errors import AgentError
+
+        server = FakeDeepSeekServer([
+            {"tool": {"name": "write_file", "args": {"path": "a.txt", "content": "x"}}},
+            {"status": 401, "error": "invalid api key"},
+        ])
+        session = new_session(self.workspace, "code", "api-error")
+        with server:
+            self.cfg.base_url = server.base_url
+            with self.assertRaises(AgentError) as ctx:
+                run_agent(self.workspace, "写文件", self.cfg, mode="code", session=session)
+        error = ctx.exception
+        self.assertTrue(getattr(error, "session_id", ""), "AgentError 没带 session_id")
+        loaded = load_session(error.session_id)
+        self.assertIsNotNone(loaded, "会话没有落盘")
+        self.assertTrue(loaded.messages, "会话消息为空")
+        # 本轮已经发生的工具调用必须留在上下文里
+        joined = str(loaded.messages)
+        self.assertIn("a.txt", joined)
+        self.assertTrue((self.workspace / "a.txt").exists())
+
+    def test_metrics_are_reported(self):
+        """模型调用后要展示延迟和 tok/s。"""
+        from chxhx.agent import _format_metrics
+
+        text = _format_metrics(2.0, {"completion_tokens": 100, "total_tokens": 150})
+        self.assertIn("延迟 2.00s", text)
+        self.assertIn("50.0 tok/s", text)
+        self.assertIn("输出 100 tok", text)
+        # 没有 completion_tokens 时退回 total_tokens
+        text = _format_metrics(1.0, {"total_tokens": 40})
+        self.assertIn("40.0 tok/s", text)
+        self.assertIn("共 40 tok", text)
+
+    def test_chat_result_exposes_elapsed_and_speed(self):
+        from chxhx.api import ChatResult
+
+        result = ChatResult(message={}, usage={"completion_tokens": 50}, elapsed=2.0)
+        self.assertAlmostEqual(result.tokens_per_second, 25.0)
+
     def test_text_only_is_not_a_deliverable(self):
         server = FakeDeepSeekServer([
             {"content": "<html><body>Minecraft</body></html>"},

@@ -78,35 +78,103 @@ def _assert_resolved_public(host, timeout=5):
             raise ToolError("域名 %s 解析到内网地址 %s，已拒绝。" % (host, address))
 
 
-def http_get(url, timeout=20, max_bytes=MAX_FETCH_BYTES, accept=None):
-    """GET 一个公网 URL，返回 (final_url, content_type, text)。"""
+def _assert_public_url(url):
+    """校验 URL 本身 + 域名解析结果，返回 (url, host)。"""
     url, host = check_url(url)
     _assert_resolved_public(host)
+    return url, host
+
+
+def _assert_public_target(url):
+    """重定向目标校验：先做 URL 检查，再做 DNS 解析检查。
+
+    与 ``_assert_public_url`` 的区别是：这里把“解析到内网”当成硬错误，
+    即使 DNS 解析失败也不放行（重定向目标是攻击者可控的，不能赌）。
+    """
+    url, host = check_url(url)
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, OSError):
+        raise ToolError("重定向目标无法解析：%s" % truncate(url, 120))
+    addresses = {info[4][0] for info in infos if info[4]}
+    if not addresses:
+        raise ToolError("重定向目标无法解析：%s" % truncate(url, 120))
+    for address in addresses:
+        if not _is_public_ip(address):
+            raise ToolError("重定向目标 %s 解析到内网地址 %s，已拒绝。" % (host, address))
+    return url, host
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """禁止 urllib 自动跟随重定向：每一跳都要我们自己校验。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_once(url, headers, timeout):
+    """发一次请求，不跟随重定向。返回 (status, headers, body_reader, final_url)。"""
+    opener = urllib.request.build_opener(_NoRedirect)
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    return opener.open(request, timeout=timeout)
+
+
+def http_get(url, timeout=20, max_bytes=MAX_FETCH_BYTES, accept=None, max_redirects=5):
+    """GET 一个公网 URL，返回 (final_url, content_type, text)。
+
+    重定向逐跳校验：每一跳都重新做 check_url + DNS 解析检查，
+    并且用不自动跟随重定向的 opener，避免“先请求、后校验”的盲 SSRF。
+    """
+    url, host = _assert_public_url(url)
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": accept or "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
-    request = urllib.request.Request(url, headers=headers, method="GET")
-    try:
-        with urllib.request.urlopen(request, timeout=max(5, int(timeout))) as response:
-            final_url = response.geturl() or url
-            check_url(final_url)
-            content_type = (response.headers.get("Content-Type") or "").lower()
-            raw = response.read(max_bytes + 1)
-            if len(raw) > max_bytes:
-                raw = raw[:max_bytes]
-            charset = response.headers.get_content_charset()
-    except urllib.error.HTTPError as exc:
-        raise ToolError("抓取失败：HTTP %s（%s）" % (exc.code, truncate(url, 120)))
-    except urllib.error.URLError as exc:
-        raise ToolError("抓取失败：%s（%s）" % (exc.reason, truncate(url, 120)))
-    except (socket.timeout, TimeoutError):
-        raise ToolError("抓取超时（%ss）：%s" % (timeout, truncate(url, 120)))
-    except OSError as exc:
-        raise ToolError("抓取失败：%s（%s）" % (exc, truncate(url, 120)))
-    text = raw.decode(charset or "utf-8", errors="replace")
-    return final_url, content_type, text
+    timeout = max(5, int(timeout))
+    current = url
+    hops = 0
+    while True:
+        try:
+            response = _open_once(current, headers, timeout)
+        except urllib.error.HTTPError as exc:
+            # 3xx 被 _NoRedirect 拦下后会以 HTTPError 形式抛出
+            location = exc.headers.get("Location") if exc.headers else None
+            if exc.code in (301, 302, 303, 307, 308) and location:
+                hops += 1
+                if hops > max_redirects:
+                    exc.close()
+                    raise ToolError("重定向次数过多（超过 %d 次）：%s" % (max_redirects, truncate(url, 120)))
+                target = urllib.parse.urljoin(current, location.strip())
+                exc.close()
+                # 关键：先校验下一跳，再发请求
+                current, _next_host = _assert_public_target(target)
+                continue
+            exc.close()
+            raise ToolError("抓取失败：HTTP %s（%s）" % (exc.code, truncate(current, 120)))
+        except urllib.error.URLError as exc:
+            raise ToolError("抓取失败：%s（%s）" % (exc.reason, truncate(current, 120)))
+        except (socket.timeout, TimeoutError):
+            raise ToolError("抓取超时（%ss）：%s" % (timeout, truncate(current, 120)))
+        except OSError as exc:
+            raise ToolError("抓取失败：%s（%s）" % (exc, truncate(current, 120)))
+        try:
+            with response:
+                final_url = response.geturl() or current
+                # 兜底：即使有代理/自定义 handler 偷偷跟随了重定向，也再校验一次
+                if final_url != current:
+                    _assert_public_target(final_url)
+                content_type = (response.headers.get("Content-Type") or "").lower()
+                raw = response.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raw = raw[:max_bytes]
+                charset = response.headers.get_content_charset()
+        except (socket.timeout, TimeoutError):
+            raise ToolError("抓取超时（%ss）：%s" % (timeout, truncate(current, 120)))
+        except OSError as exc:
+            raise ToolError("抓取失败：%s（%s）" % (exc, truncate(current, 120)))
+        text = raw.decode(charset or "utf-8", errors="replace")
+        return final_url, content_type, text
 
 
 def html_to_text(markup, max_chars=MAX_RESULT_CHARS):

@@ -111,6 +111,29 @@ class ChatResumeTests(unittest.TestCase):
         joined = json.dumps(saved.messages, ensure_ascii=False)
         self.assertIn("第二轮需求：加测试", joined)
 
+    def test_materials_injected_only_once(self):
+        """续聊时 materials 正文不能注入两遍（漏洞6）。"""
+        materials = self.tmp / "materials"
+        materials.mkdir(parents=True, exist_ok=True)
+        marker = "UNIQUE_MATERIAL_MARKER_12345"
+        (materials / "note.txt").write_text(marker + "\n", encoding="utf-8")
+
+        first = self._first_turn()
+        stored = load_session(first.session_id)
+        second_server = FakeDeepSeekServer([
+            {"tool": {"name": "finish", "args": {"summary": "第二轮完成"}}},
+        ])
+        with second_server:
+            self.cfg.base_url = second_server.base_url
+            result = run_agent(
+                self.workspace, "继续", self.cfg,
+                mode="code", session=stored, history=stored.messages,
+            )
+        self.assertTrue(result.ok, result.error)
+        payload = second_server.requests[0]
+        texts = _texts(payload)
+        self.assertEqual(texts.count(marker), 1, "materials 正文被注入了多次")
+
     def test_history_without_system_prompt_gets_one(self):
         """旧会话如果丢了 system 消息，续聊时要补回来。"""
         first = self._first_turn()

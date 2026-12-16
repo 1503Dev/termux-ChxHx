@@ -128,6 +128,33 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("API Key", out.getvalue())
 
+    def test_backup_list_and_clear(self):
+        """backup clear 一键清除 backups 里的文件备份。"""
+        backups = self.tmp / "home" / "state" / "backups"
+        backups.mkdir(parents=True, exist_ok=True)
+        (backups / "20260101-000000-a.txt").write_text("x" * 100, encoding="utf-8")
+        (backups / "20260101-000001-b.txt").write_text("y" * 50, encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(main(["backup"]), 0)
+        self.assertIn("20260101-000000-a.txt", out.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(main(["backup", "clear", "--yes"]), 0)
+        self.assertIn("已清除 2 个文件备份", out.getvalue())
+        self.assertEqual(list(backups.iterdir()), [])
+
+    def test_backup_clear_empty(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(main(["backup", "clear", "--yes"]), 0)
+        self.assertIn("已经是空的", out.getvalue())
+
+    def test_version_is_1_0_4(self):
+        from chxhx import __version__
+
+        self.assertEqual(__version__, "1.0.4")
+
 
 if __name__ == "__main__":
     unittest.main()

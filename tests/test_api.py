@@ -86,5 +86,48 @@ class BalanceClientTests(unittest.TestCase):
         self.assertEqual(balance.infos, [])
 
 
+class ParseRetryTests(unittest.TestCase):
+    """_parse_response 抛出的可重试错误必须真的重试（漏洞8）。"""
+
+    def test_parse_error_is_retried(self):
+        from unittest import mock
+
+        client = DeepSeekClient("sk-test", "http://127.0.0.1:1", timeout=5, max_retries=2)
+        calls = {"n": 0}
+
+        def fake_request(method, url, payload):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # 第一次返回没有 choices 的响应 → _parse_response 抛可重试 ApiError
+                return {"error": {"message": "insufficient_system_resource"}}
+            return {
+                "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                "model": "deepseek-flash",
+            }
+
+        with mock.patch.object(client, "_request_json", side_effect=fake_request), \
+             mock.patch("chxhx.api.time.sleep", return_value=None):
+            result = client.chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(calls["n"], 2, "解析错误没有触发重试")
+        self.assertEqual(result.content, "ok")
+
+    def test_parse_error_gives_up_after_max_retries(self):
+        from unittest import mock
+
+        client = DeepSeekClient("sk-test", "http://127.0.0.1:1", timeout=5, max_retries=1)
+        calls = {"n": 0}
+
+        def fake_request(method, url, payload):
+            calls["n"] += 1
+            return {"error": {"message": "insufficient_system_resource"}}
+
+        with mock.patch.object(client, "_request_json", side_effect=fake_request), \
+             mock.patch("chxhx.api.time.sleep", return_value=None):
+            with self.assertRaises(ApiError):
+                client.chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(calls["n"], 2, "重试次数不对（1 次初始 + 1 次重试）")
+
+
 if __name__ == "__main__":
     unittest.main()
