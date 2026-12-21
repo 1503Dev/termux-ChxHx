@@ -1,6 +1,6 @@
 """ChxHx — 通用编程智能体。"""
 
-__version__ = "1.0.4"
+__version__ = "1.0.5"
 BUILD = ""
 VERSION_DISPLAY = __version__
 APP_NAME = "ChxHx"

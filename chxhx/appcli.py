@@ -44,7 +44,9 @@ def register(sub):
     p.add_argument("--target", choices=["web", "python"], default="web")
     p.add_argument("--model")
     p.add_argument("--max-steps", type=int)
-    p.add_argument("--think", action="store_true")
+    p.add_argument("--think", nargs="?", const="high", default=None, metavar="LEVEL",
+                   choices=["off", "low", "high", "max"],
+                   help="思考档位：off / low / high / max（不带值等于 high）")
     p.add_argument("--no-shell", action="store_true")
     p.add_argument("--apk", dest="apk", action="store_true", default=None)
     p.add_argument("--no-apk", dest="apk", action="store_false")
@@ -56,7 +58,9 @@ def register(sub):
     p.add_argument("project", help="项目目录或目录名")
     p.add_argument("request", nargs="+", help="修改需求")
     p.add_argument("--max-steps", type=int)
-    p.add_argument("--think", action="store_true")
+    p.add_argument("--think", nargs="?", const="high", default=None, metavar="LEVEL",
+                   choices=["off", "low", "high", "max"],
+                   help="思考档位：off / low / high / max（不带值等于 high）")
     p.add_argument("--no-shell", action="store_true")
     p.add_argument("--apk", dest="apk", action="store_true", default=None)
     p.add_argument("--no-apk", dest="apk", action="store_false")

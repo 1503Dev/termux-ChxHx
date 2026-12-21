@@ -172,6 +172,7 @@ class Spinner:
         self._stop = threading.Event()
         self._thread = None
         self._start = 0.0
+        self._stopped = False
         self._tty = sys.stderr.isatty()
 
     def __enter__(self):
@@ -204,7 +205,11 @@ class Spinner:
     def update(self, message):
         self.message = message
 
-    def __exit__(self, exc_type, exc, tb):
+    def stop(self):
+        """提前停止 spinner（开始流式输出时调用）；可重复调用。"""
+        if getattr(self, "_stopped", False):
+            return
+        self._stopped = True
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=0.4)
@@ -213,10 +218,56 @@ class Spinner:
                 sys.stderr.flush()
             except (OSError, ValueError):
                 pass
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop()
         elapsed = time.time() - self._start
         if not self._tty:
             self.console.write(" 完成 (%.1fs)" % elapsed, err=True)
         return False
+
+
+class StreamPrinter:
+    """把模型流式输出（思考过程）一点一点写出来。
+
+    思考过程是灰字、带前缀；换行后自动缩进，避免和正文糊在一起。
+    输出超过 max_chars 后不再刷屏，只继续计数。
+    """
+
+    def __init__(self, console, prefix="  ◇ 思考：", indent="    ", max_chars=6000):
+        self.console = console
+        self.prefix = prefix
+        self.indent = indent
+        self.max_chars = max_chars
+        self.started = False
+        self.chars = 0
+        self._truncated = False
+
+    def feed(self, text):
+        if not text:
+            return
+        text = str(text)
+        if not self.started:
+            self.started = True
+            self.console.write(self.console.dim(self.prefix), end="")
+        room = self.max_chars - self.chars
+        if room <= 0:
+            if not self._truncated:
+                self._truncated = True
+                self.console.write(self.console.dim("…"), end="")
+            return
+        piece = text[:room]
+        self.chars += len(piece)
+        if self.chars > self.max_chars:
+            piece = piece[:room]
+        self.console.write(self.console.dim(piece.replace("\n", "\n" + self.indent)), end="")
+
+    def finish(self):
+        if not self.started:
+            return
+        self.started = False
+        self.console.write("")
+
 
 
 class Progress:

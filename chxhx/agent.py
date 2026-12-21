@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import __version__
-from .api import DeepSeekClient
+from .api import DeepSeekClient, cache_hit_rate
 from .errors import AgentError, ApiError
 from .material import build_user_content, load_materials, strip_images_from_content
 from .project import project_context
@@ -23,12 +23,12 @@ from .sessions import sanitize_messages, save_session
 from .snapshot import create_snapshot
 from .storage import ensure_layout, logs_dir
 from .tools import READONLY_TOOLS, TOOL_SCHEMAS, WEB_TOOLS, ToolContext, execute_tool
-from .ui import Console, Progress, Spinner
+from .ui import Console, Progress, Spinner, StreamPrinter
 from .utils import ensure_dir, human_duration, is_relative_to, now_iso, truncate
 from .validator import validate_project
 
-# 安全模式不审查这些纯记账/收尾工具：审查它们只会白烧额度，还可能挡住收尾
-SAFE_MODE_SKIP = {"finish", "update_plan"}
+# 安全模式不审查这些纯记账/收尾/澄清工具：审查它们只会白烧额度，还可能挡住收尾
+SAFE_MODE_SKIP = {"finish", "update_plan", "ask_question"}
 
 
 @dataclass
@@ -60,6 +60,11 @@ class AgentResult:
     @property
     def total_tokens(self):
         return int(self.usage.get("total_tokens", 0) or 0)
+
+    @property
+    def cache_hit_rate(self):
+        """整轮 prompt 缓存命中率（0~1）；没有缓存统计时返回 0.0。"""
+        return cache_hit_rate(self.usage) or 0.0
 
 
 class RunLogger:
@@ -131,32 +136,48 @@ def _tool_label(name, args):
         return "update_plan · 更新计划"
     if name == "finish":
         return "finish · 提交"
+    if name == "ask_question":
+        questions = args.get("questions") or []
+        return "ask_question · 向用户确认 %d 个问题" % (len(questions) if isinstance(questions, list) else 0)
     return name
 
 
-def _format_metrics(elapsed, usage):
-    """把一次模型调用的延迟和吞吐格式化成一行。"""
+def _format_metrics(elapsed, usage, latency=None, cache_rate=None):
+    """把一次模型调用的 ping 延迟、吞吐和缓存命中率格式化成一行。
+
+    latency 是与 API 的 ping 延迟（首字节/首个 chunk 到达时间）；
+    不传时退回 elapsed（兼容旧调用）。
+    elapsed 只用于算吞吐。
+    """
     usage = usage or {}
     completion = int(usage.get("completion_tokens", 0) or 0)
     total = int(usage.get("total_tokens", 0) or 0)
-    parts = ["延迟 %.2fs" % elapsed]
-    if completion:
-        speed = completion / elapsed if elapsed > 0 else 0.0
-        parts.append("%.1f tok/s" % speed)
+    ping = float(latency if latency is not None else elapsed or 0.0)
+    parts = ["延迟 %.2fs（ping）" % ping if latency is not None else "延迟 %.2fs" % ping]
+    if completion and elapsed > 0:
+        parts.append("%.1f tok/s" % (completion / elapsed))
         parts.append("输出 %d tok" % completion)
-    elif total:
-        speed = total / elapsed if elapsed > 0 else 0.0
-        parts.append("%.1f tok/s" % speed)
+    elif total and elapsed > 0:
+        parts.append("%.1f tok/s" % (total / elapsed))
         parts.append("共 %d tok" % total)
+    if cache_rate is None:
+        cache_rate = cache_hit_rate(usage)
+    if cache_rate is not None:
+        parts.append("缓存命中 %.0f%%" % (round(cache_rate * 100)))
     return " · ".join(parts)
 
 
 def _report_step_metrics(console, result, step, limit):
-    """模型调用返回后，同步展示延迟和 tok/s。"""
+    """模型调用返回后，展示 ping 延迟、tok/s 与缓存命中率。"""
     elapsed = float(getattr(result, "elapsed", 0.0) or 0.0)
-    if elapsed <= 0:
+    latency = float(getattr(result, "latency", 0.0) or 0.0)
+    if elapsed <= 0 and latency <= 0:
         return
-    text = _format_metrics(elapsed, getattr(result, "usage", {}) or {})
+    text = _format_metrics(
+        elapsed,
+        getattr(result, "usage", {}) or {},
+        latency=latency or None,
+    )
     console.detail("模型响应：%s" % text, indent=2)
 
 
@@ -179,6 +200,10 @@ def _print_result(console, name, output):
         return
     if name == "update_plan":
         console.detail("计划已更新", indent=4)
+        return
+    if name == "ask_question":
+        first = text.splitlines()[0] if text.splitlines() else ""
+        console.detail(truncate(first, 180, "…"), indent=4)
         return
     if name == "finish" and text.startswith("已完成"):
         console.ok("任务完成")
@@ -287,6 +312,7 @@ def run_agent(
     title=None,
     validator=None,
     allowed_roots=None,
+    ask_handler=None,
 ):
     workspace = Path(workspace).resolve()
     ensure_layout()
@@ -361,6 +387,7 @@ def run_agent(
         validator=validator,
         allowed_roots=allowed_roots,
         log_event=logger.event,
+        ask_handler=ask_handler,
     )
     tools = [tool for tool in TOOL_SCHEMAS if tool["function"]["name"] not in ({"finish"} if read_only else set())]
     if read_only:
@@ -424,17 +451,35 @@ def run_agent(
         for step in range(1, limit + 1):
             steps = step
             messages = _compact(messages, logger, console)
-            with Spinner(console, "DeepSeek 思考中（第 %d/%d 步）" % (step, limit)):
+            # 思考过程流式输出：首个 delta 到达时停掉 spinner，边生成边写终端
+            stream = StreamPrinter(console)
+            spinner_box = {"spinner": None}
+
+            def on_delta(kind, text, _stream=stream, _box=spinner_box):
+                if kind != "reasoning":
+                    return
+                spinner = _box.get("spinner")
+                if spinner is not None:
+                    spinner.stop()
+                _stream.feed(text)
+
+            client.on_delta = on_delta
+            with Spinner(console, "DeepSeek 思考中（第 %d/%d 步）" % (step, limit)) as spinner:
+                spinner_box["spinner"] = spinner
                 try:
-                    result = client.chat(messages, tools=tools, tool_choice="auto")
-                except ApiError as exc:
-                    if images_enabled and exc.status == 400:
-                        images_enabled = False
-                        console.warn("模型不接受图片素材，已改为只发送文本。")
-                        messages[-1]["content"] = strip_images_from_content(messages[-1].get("content", ""))
+                    try:
                         result = client.chat(messages, tools=tools, tool_choice="auto")
-                    else:
-                        raise
+                    except ApiError as exc:
+                        if images_enabled and exc.status == 400:
+                            images_enabled = False
+                            console.warn("模型不接受图片素材，已改为只发送文本。")
+                            messages[-1]["content"] = strip_images_from_content(messages[-1].get("content", ""))
+                            result = client.chat(messages, tools=tools, tool_choice="auto")
+                        else:
+                            raise
+                finally:
+                    spinner_box["spinner"] = None
+            stream.finish()
             _report_step_metrics(console, result, step, limit)
             model_name = result.model or model_name
             _add_usage(used, result.usage)

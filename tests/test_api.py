@@ -92,10 +92,10 @@ class ParseRetryTests(unittest.TestCase):
     def test_parse_error_is_retried(self):
         from unittest import mock
 
-        client = DeepSeekClient("sk-test", "http://127.0.0.1:1", timeout=5, max_retries=2)
+        client = DeepSeekClient("sk-test", "http://127.0.0.1:1", timeout=5, max_retries=2, stream=False)
         calls = {"n": 0}
 
-        def fake_request(method, url, payload):
+        def fake_request(method, url, payload, meta=None):
             calls["n"] += 1
             if calls["n"] == 1:
                 # 第一次返回没有 choices 的响应 → _parse_response 抛可重试 ApiError
@@ -115,10 +115,10 @@ class ParseRetryTests(unittest.TestCase):
     def test_parse_error_gives_up_after_max_retries(self):
         from unittest import mock
 
-        client = DeepSeekClient("sk-test", "http://127.0.0.1:1", timeout=5, max_retries=1)
+        client = DeepSeekClient("sk-test", "http://127.0.0.1:1", timeout=5, max_retries=1, stream=False)
         calls = {"n": 0}
 
-        def fake_request(method, url, payload):
+        def fake_request(method, url, payload, meta=None):
             calls["n"] += 1
             return {"error": {"message": "insufficient_system_resource"}}
 

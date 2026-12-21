@@ -23,6 +23,44 @@ DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-flash"
 APP_META_FILE = "app.json"
 
+# 思考模式四档：Off / Low / High / Max，默认 High（足够处理大多数任务）
+THINKING_LEVELS = ("off", "low", "high", "max")
+DEFAULT_THINKING = "high"
+THINKING_LABELS = {
+    "off": "Off（关闭思考，最快最省）",
+    "low": "Low（轻度思考，简单改动）",
+    "high": "High（默认，大多数任务够用）",
+    "max": "Max（最慢最深，复杂重构/硬 bug）",
+}
+_THINKING_ALIASES = {
+    "off": "off", "none": "off", "no": "off", "false": "off", "0": "off",
+    "disable": "off", "disabled": "off", "close": "off", "关闭": "off", "关": "off",
+    "low": "low", "light": "low", "min": "low", "minimal": "low", "低": "low", "轻": "low",
+    "high": "high", "medium": "high", "mid": "high", "normal": "high", "on": "high",
+    "true": "high", "yes": "high", "1": "high", "enable": "high", "enabled": "high",
+    "default": "high", "高": "high", "中": "high", "标准": "high",
+    "max": "max", "maximum": "max", "highest": "max", "ultra": "max", "极限": "max",
+    "最大": "max", "最高": "max",
+}
+
+
+def normalize_thinking(value, default=DEFAULT_THINKING):
+    """把布尔/字符串统一成 off|low|high|max；不认识的值回退到 default。
+
+    兼容旧配置：thinking=true → high，thinking=false → off。
+    """
+    if isinstance(value, bool):
+        return "high" if value else "off"
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    return _THINKING_ALIASES.get(text, default)
+
+
+def thinking_label(level):
+    level = normalize_thinking(level)
+    return THINKING_LABELS.get(level, level)
+
 
 def _bool(value, default):
     if isinstance(value, bool):
@@ -49,7 +87,8 @@ class Config:
     api_key: str = ""
     base_url: str = DEFAULT_BASE_URL
     model: str = DEFAULT_MODEL
-    thinking: bool = False
+    # 思考模式档位：off / low / high / max，默认 high
+    thinking: str = DEFAULT_THINKING
     max_steps: int = 80
     max_tokens: int = 16384
     timeout: int = 240
@@ -74,7 +113,7 @@ class Config:
         self.max_steps = _int(self.max_steps, 80, 5, 400)
         self.max_tokens = _int(self.max_tokens, 16384, 512, 131072)
         self.timeout = _int(self.timeout, 240, 20, 1200)
-        self.thinking = _bool(self.thinking, False)
+        self.thinking = normalize_thinking(self.thinking)
         self.auto_verify = _bool(self.auto_verify, True)
         self.allow_shell = _bool(self.allow_shell, True)
         self.confirmation = _bool(self.confirmation, True)
@@ -128,7 +167,7 @@ def load_config(path=None):
     if os.environ.get("DEEPSEEK_MODEL"):
         cfg.model = os.environ["DEEPSEEK_MODEL"].strip()
     if os.environ.get("CHXHX_THINKING") is not None:
-        cfg.thinking = _bool(os.environ.get("CHXHX_THINKING"), cfg.thinking)
+        cfg.thinking = normalize_thinking(os.environ.get("CHXHX_THINKING"), cfg.thinking)
     if os.environ.get("CHXHX_MAX_STEPS"):
         cfg.max_steps = _int(os.environ.get("CHXHX_MAX_STEPS"), cfg.max_steps, 5, 400)
     if os.environ.get("CHXHX_ALLOW_SHELL") is not None:

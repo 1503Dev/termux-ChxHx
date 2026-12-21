@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -48,10 +49,13 @@ CONFIRM_PATTERNS = [
     r"\bwget\b.*\|\s*(ba)?sh\b", r"\bssh\b", r"\bscp\b",
 ]
 READONLY_ALLOW = re.compile(
-    r"^\s*(git\s+(status|diff|log|show|rev-parse|ls-files|blame|shortlog|show-ref)|"
-    r"cd|ls|cat|head|tail|grep|rg|find|wc|du|file|stat|pwd|echo|"
-    r"python3?\s+-m\s+(pytest|unittest|json\.tool|compileall)|"
-    r"node\s+--check|npm\s+(test|run\s+test)|pytest|go\s+test|cargo\s+test)\b"
+    r"^\s*(git\s+(status|diff|log|show|rev-parse|ls-files|blame|shortlog|show-ref|grep)|"
+    r"cd|ls|cat|head|tail|grep|rg|find|wc|du|file|stat|pwd|echo|sort|uniq|cut|diff|comm|nl|jq|"
+    # 代码审查/静态检查工具：能跑但不写文件
+    r"ruff|flake8|pyflakes|pylint|mypy|bandit|vulture|shellcheck|hadolint|eslint|stylelint|"
+    r"black\s+--check|isort\s+--check|prettier\s+--check|tsc\s+--noEmit|php\s+-l|ruby\s+-c|"
+    r"python3?\s+-m\s+(pytest|unittest|json\.tool|compileall|pyflakes|pylint|mypy|ruff|flake8|bandit|coverage)|"
+    r"node\s+--check|npm\s+(test|run\s+(test|lint|typecheck|check))|pytest|go\s+(test|vet)|cargo\s+(test|clippy))\b"
 )
 
 # 只读模式下禁止的 shell 写法：它们能绕过路径检查或产生写入
@@ -63,6 +67,7 @@ READONLY_DENY = [
     (r"\b(?:ba|z|k|da|fi)?sh\s+-c\b", "嵌套 shell -c"),
     (r"\bprintenv\b", "printenv"),
     (r"\b-tee\w*\b", "tee"),
+    (r"--output(=|\s)", "会写文件的 --output 选项"),
     (r"(?<![-\w])(?:-exec\w*|-ok\w*|-delete|-fprint\w*|-fls)", "find 的执行/写文件动作"),
     # 写重定向：>、>>、1>、2>、&>、&>>、>|（clobber）、<>、1>> 等
     # 注意不能误伤 2>&1 / >&2 这类 fd 复制（它们不写文件）
@@ -96,6 +101,9 @@ class ToolContext:
     no_tool_failure: bool = False
     allowed_roots: object = None
     log_event: object = None
+    # 向用户提问的回调：handler(questions) -> {问题 id: [选项,...] | "文本"}
+    # 默认在终端交互式提问；Web 控制台会换成"发给电脑网页、等用户点选"。
+    ask_handler: object = None
 
     def __post_init__(self):
         self.workspace = Path(self.workspace).resolve()
@@ -572,6 +580,23 @@ def _resolve_command_target(ctx, raw):
         return None
 
 
+def readonly_allowed(command):
+    """只读模式（review/ask）下这条命令是否放行：白名单 + 黑名单双重判定。"""
+    command = str(command or "").strip()
+    if not command:
+        return False
+    segments = [seg.strip() for seg in re.split(r"&&|\|\||;|\|", command) if seg.strip()]
+    if not segments:
+        return False
+    for segment in segments:
+        if not READONLY_ALLOW.match(segment):
+            return False
+    for pattern, _label in READONLY_DENY:
+        if re.search(pattern, command):
+            return False
+    return True
+
+
 def _check_readonly_command(ctx, command):
     """只读模式：逐段校验命令白名单，并禁止绕过手段。"""
     segments = _shell_segments(command)
@@ -826,6 +851,139 @@ def tool_web_fetch(ctx, args):
 
 
 
+MAX_QUESTIONS = 4
+MAX_OPTIONS = 6
+
+
+def normalize_questions(raw):
+    """校验并整理 ask_question 的问题列表；格式不对抛 ToolError。"""
+    if not isinstance(raw, list) or not raw:
+        _error("questions 必须是非空数组（1-%d 个问题）。" % MAX_QUESTIONS)
+    if len(raw) > MAX_QUESTIONS:
+        _error("一次最多问 %d 个问题，请挑最关键的。" % MAX_QUESTIONS)
+    questions = []
+    for index, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            _error("第 %d 个问题必须是对象：{question, options, multi}。" % index)
+        text = str(item.get("question") or "").strip()
+        if not text:
+            _error("第 %d 个问题缺少 question。" % index)
+        options = item.get("options")
+        if not isinstance(options, list) or len(options) < 2:
+            _error("第 %d 个问题需要至少 2 个 options。" % index)
+        cleaned = []
+        for option in options[:MAX_OPTIONS]:
+            value = str(option if option is not None else "").strip()
+            if value and value not in cleaned:
+                cleaned.append(value[:200])
+        if len(cleaned) < 2:
+            _error("第 %d 个问题的 options 太少或重复，需要至少 2 个不同选项。" % index)
+        questions.append({
+            "id": str(item.get("id") or "q%d" % index)[:40],
+            "question": text[:400],
+            "options": cleaned,
+            "multi": bool(item.get("multi", True)),
+        })
+    return questions
+
+
+def _questions_text(questions):
+    lines = ["问题："]
+    for index, item in enumerate(questions, 1):
+        lines.append("%d. %s" % (index, item["question"]))
+        for opt_index, option in enumerate(item["options"], 1):
+            lines.append("   %d) %s" % (opt_index, option))
+    return "\n".join(lines)
+
+
+def _unanswered_text(questions):
+    return (
+        _questions_text(questions)
+        + "\n（当前没有可用的用户输入：无法提问。请按最合理的默认继续，"
+        "并在 finish 摘要里说明你的假设；如果确实无法继续，说明缺少什么信息。）"
+    )
+
+
+def console_ask_handler(console):
+    """默认提问器：在终端里把问题打印出来，让用户选编号或直接写说明。"""
+
+    def handler(questions):
+        console.print("")
+        console.section("需要你确认")
+        for index, item in enumerate(questions, 1):
+            hint = "可多选" if item["multi"] else "单选"
+            console.detail("%d. %s（%s）" % (index, item["question"], hint), indent=2)
+            for opt_index, option in enumerate(item["options"], 1):
+                console.detail("%d) %s" % (opt_index, option), indent=4)
+        console.detail("回答方式：输入编号（多个用逗号分隔，如 1,3），回车跳过，或直接写补充说明。", indent=2)
+        answers = {}
+        for index, item in enumerate(questions, 1):
+            try:
+                raw = input("  问题 %d > " % index).strip()
+            except (EOFError, KeyboardInterrupt):
+                raw = ""
+            if not raw:
+                continue
+            picks = []
+            parts = [part.strip() for part in raw.replace("，", ",").split(",") if part.strip()]
+            if parts and all(part.isdigit() for part in parts):
+                for part in parts:
+                    number = int(part)
+                    if 1 <= number <= len(item["options"]):
+                        if item["options"][number - 1] not in picks:
+                            picks.append(item["options"][number - 1])
+                if not item["multi"]:
+                    picks = picks[:1]
+                answers[item["id"]] = picks
+            else:
+                answers[item["id"]] = raw
+        return answers
+
+    return handler
+
+
+def tool_ask_question(ctx, args):
+    """需求模糊时主动向用户提问（多选/单选），而不是靠猜。"""
+    questions = normalize_questions(args.get("questions"))
+    handler = getattr(ctx, "ask_handler", None)
+    if handler is None:
+        if getattr(ctx, "assume_yes", False) or not sys.stdin.isatty():
+            return _unanswered_text(questions)
+        handler = console_ask_handler(ctx.console or _NullConsole())
+    try:
+        answers = handler(questions)
+    except Exception as exc:
+        return "提问失败：%s: %s\n%s" % (type(exc).__name__, exc, _unanswered_text(questions))
+    if not answers:
+        return _unanswered_text(questions)
+    ctx.stats["questions"] = ctx.stats.get("questions", 0) + 1
+    lines = ["用户已回答："]
+    for item in questions:
+        picked = answers.get(item["id"])
+        if picked is None:
+            picked = answers.get(item["question"])
+        if not picked:
+            lines.append("- %s → （用户没回答，按最合理的默认继续）" % item["question"])
+            continue
+        if isinstance(picked, (list, tuple)):
+            picked = "、".join(str(value) for value in picked) or "（未选择）"
+        lines.append("- %s → %s" % (item["question"], picked))
+    return "\n".join(lines)
+
+
+class _NullConsole:
+    """没有 console 时给 ask 用的静音壳。"""
+
+    def print(self, *args, **kwargs):
+        return None
+
+    def detail(self, *args, **kwargs):
+        return None
+
+    def section(self, *args, **kwargs):
+        return None
+
+
 def tool_finish(ctx, args):
     summary = args.get("summary")
     if not isinstance(summary, str) or not summary.strip():
@@ -897,6 +1055,37 @@ TOOL_SCHEMAS = [
      "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "max_chars": {"type": "integer"}}, "required": ["url"]}}},
     {"type": "function", "function": {"name": "finish", "description": "完成任务；会做 git diff --check 和自动测试，失败会拒绝结束。",
      "parameters": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}}},
+    {"type": "function", "function": {
+        "name": "ask_question",
+        "description": (
+            "需求模糊时向用户提出多选问题澄清（1-4 个问题，每题 2-6 个选项，默认多选）。"
+            "不要靠猜：影响方向、命名、范围、数据取舍的选择先问清楚；用户答完再继续。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "description": "要问用户的问题列表，按重要程度排序，最多 4 个。",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "description": "问题短 id，例如 q1。"},
+                            "question": {"type": "string", "description": "问题本身，一句话说清楚。"},
+                            "options": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "候选答案 2-6 个，要具体可执行。",
+                            },
+                            "multi": {"type": "boolean", "description": "是否允许多选，默认 true。"},
+                        },
+                        "required": ["question", "options"],
+                    },
+                },
+            },
+            "required": ["questions"],
+        },
+    }},
 ]
 
 REASON_FIELD = {
@@ -942,6 +1131,7 @@ TOOL_FUNCTIONS = {
     "web_search": tool_web_search,
     "web_fetch": tool_web_fetch,
     "finish": tool_finish,
+    "ask_question": tool_ask_question,
 }
 
 WEB_TOOLS = {"web_search", "web_fetch"}
@@ -949,6 +1139,7 @@ WEB_TOOLS = {"web_search", "web_fetch"}
 READONLY_TOOLS = {
     "list_tree", "read_file", "search_text", "find_files", "run_command",
     "run_tests", "git_status", "git_diff", "git_log", "web_search", "web_fetch",
+    "ask_question",
 }
 
 

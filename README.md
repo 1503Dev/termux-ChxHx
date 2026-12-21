@@ -4,7 +4,7 @@
 > **AI 与隐私提示**：输出由大模型生成，可能错误；请自行审查后再使用。你选择发送的代码、materials 和问题会发送到你配置的 API 服务商；不要放入无权上传的代码、密钥、个人信息或敏感数据。
 
 
-**版本：1.0.4**
+**版本：1.0.5**
 
 ## 上一代AppForge复制黏贴过来的功能
 
@@ -34,7 +34,7 @@ chxhx improve ~/storage/emulated/0/1503Dev/ChxHx/apps/demo-ledger "增加导出 
 
 ### 1. 安装
 
-把 `ChxHx-1.0.4.zip` 传到手机，解压后进入 `ChxHx/`：
+把 `ChxHx-1.0.5.zip` 传到手机，解压后进入 `ChxHx/`：
 
 ```bash
 cd ~/storage/shared/Download/ChxHx
@@ -95,6 +95,8 @@ chxhx fix                 # 运行测试并修复
 | `chxhx snapshot [list/create/restore/clear]` | 工作区快照与覆盖回滚（最多 3 份，不依赖 Git） |
 | `chxhx backup [list/clear]` | 查看/一键清除 `state/backups/` 里的文件备份 |
 | `chxhx init [目录] [--git]` | 初始化工作区 |
+| `chxhx lan [--port 8765]` | 手机端局域网服务（权威源：任务队列/状态/日志/文件）+ 配对码 |
+| `chxhx web --phone IP:PORT` | 电脑端 Web 控制台（本机 `127.0.0.1`，桥接手机端） |
 | `chxhx config` | 查看/修改配置 |
 | `chxhx balance [--json]` | 查询 DeepSeek 账户余额（不消耗 token） |
 | `chxhx doctor [--fix]` | 环境检查/按需安装 |
@@ -141,7 +143,9 @@ chxhx review
 chxhx review --diff
 ```
 
-输出按严重程度排序的问题、文件行号、原因和建议。
+输出按严重程度排序的问题、文件行号、原因和建议。review 是只读模式，但**有 `run_command`**：
+可以跑 `unittest/pytest`、`ruff`、`flake8`、`pylint`、`mypy`、`eslint`、`tsc --noEmit`、
+`black --check`、`git diff/log` 等只读命令来验证判断，写文件/改环境的命令依旧被拦截。
 
 ### 修复测试
 
@@ -190,11 +194,55 @@ chxhx backup clear --yes  # 跳过确认
 
 ### 模型调用指标
 
-每次模型调用返回后会同步显示延迟与吞吐，例如：
+模型用 SSE 流式返回，**思考过程实时打在终端上**（灰字、带 `◇ 思考：` 前缀，超过 6000 字自动截断）：
 
 ```text
-  模型响应：延迟 0.18s · 109.2 tok/s · 输出 20 tok
+  ◇ 思考：先看目录结构，再定位 balance 的实现……
+  模型响应：延迟 0.05s（ping） · 109.2 tok/s · 输出 20 tok · 缓存命中 62%
 ```
+
+- `延迟 xx（ping）` = 从发出请求到收到首字节/首个 chunk 的时间，也就是**与 API 的 ping 延迟**
+  （不再用整轮生成耗时充当延迟）；
+- `缓存命中 xx%` = `prompt_cache_hit_tokens / (hit + miss)`，来自本次调用的 usage；
+- 整轮结束后再汇总一次「步数 / 耗时 / Token / 缓存命中」。
+
+### 四个手动挡：Off / Low / High / Max
+
+```bash
+chxhx setup                      # 交互式选择四档，默认 High
+chxhx config --thinking max      # 改默认档位
+chxhx config --no-thinking       # 等同 --thinking off
+chxhx do "重构订单模块" --think max
+chxhx chat --think off
+```
+
+| 档位 | 适用场景 |
+| --- | --- |
+| `off` | 关闭思考，最快最省 |
+| `low` | 轻度思考，简单改动 |
+| `high` | 默认，足够处理大多数任务 |
+| `max` | 最慢最深，复杂重构/硬bug |
+
+请求体里 `off` 对应 `thinking: {"type": "disabled"}`，其余档位对应
+`{"type": "enabled", "effort": "low|high|max"}`。旧配置里的 `thinking: true/false` 仍然兼容
+（`true → high`，`false → off`）。
+
+### 需求模糊时先问：`ask_question`
+
+Agent 遇到影响方向/命名/范围的选择时，会用 `ask_question` 主动向你提问（1-4 个问题、每题 2-6 个选项，默认多选），
+而不是靠猜：
+
+```text
+  需要你确认
+    1. 改哪个入口？（可多选）
+      1) cli.py
+      2) todo.py
+    回答方式：输入编号（多个用逗号分隔，如 1,3），回车跳过，或直接写补充说明。
+  问题 1 > 1,2
+```
+
+非交互环境（`--yes`、管道）无法提问时，工具会明确告诉模型「按最合理的默认继续，并在摘要里说明假设」。
+在电脑 Web 控制台里，这类问题会变成可点选的多选卡片，见下一节。
 
 ### 查询 DeepSeek 余额
 
@@ -216,8 +264,20 @@ DeepSeek 余额
     充值余额  ¥100.00
     赠送余额  ¥10.00
 
+  时段提醒：梁文峰时间（双倍价格）
+    当前时间：2026-12-18 10:30（北京时间·联网）
+    DeepSeek 双倍价格时段，非紧急任务建议等到梁文谷时间再跑。
+    下一次切换：梁文谷时间 · 2026-12-18 12:00（1 小时 30 分钟后）
+
 ✓ 账户可用。
 ```
+
+峰谷时段：工作日 **9:00-12:00**、**14:00-18:00** 是 DeepSeek 双倍价格的
+**梁文峰时间**；其余时间（含双休日全天）是正常价格的 **梁文谷时间**。
+时间优先取余额接口响应里的 HTTP `Date` 头换算成北京时间，取不到（未联网）时回退本机时间。
+总余额低于 **5 元** 时会额外打印一条余额不足提醒。
+这些文案、时段与阈值都在 [`chxhx/tariff.py`](chxhx/tariff.py) 顶部的常量里，
+改完运行 `python -m unittest discover -v` 即可验证。
 
 `chat` 里也可以直接用 `/balance` 查看；`--json` 输出适合脚本处理的原始结构：
 
@@ -231,6 +291,46 @@ DeepSeek 余额
 ```
 
 如果 `base_url` 是带 `/v1` 前缀的兼容代理，命令会先试 `<base_url>/user/balance`，返回 404 时自动回退到同一主机的 `/user/balance`。
+
+---
+
+### 浏览器图形化界面：`chxhx lan`
+
+```bash
+chxhx lan                      # 默认监听 0.0.0.0:8765，打印局域网地址和配对码
+chxhx lan --show-code          # 只打印配对码
+chxhx lan --new-code           # 换一个配对码（旧码失效，已配对令牌不受影响）
+```
+
+输出示例：
+
+```text
+ChxHx 手机端局域网服务
+────────────────────────────
+  监听：http://192.168.1.5:8765（本机 127.0.0.1:8765）
+  配对码：K7M2QX（电脑上运行 chxhx web 时输入）
+  工作区：/storage/emulated/0/1503Dev/ChxHx/workspace/ChxHx
+  权威源在这里：任务队列、运行状态、日志、文件都由手机端保存。
+  电脑端：chxhx web --phone 192.168.1.5:8765
+```
+
+手机端提供的接口（除 `/`、`/api/info`、`/api/pair` 外都需要 `X-ChxHx-Token` 令牌）：
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| GET | `/api/info` | 版本、工作区、是否已配对 |
+| POST | `/api/pair` | `{"code": "K7M2QX"}` → 换取令牌 |
+| GET | `/api/state` | 权威状态：队列、当前任务、任务列表、工作区 |
+| POST | `/api/tasks` | `{"prompt", "mode": "code\|ask\|review", "max_steps"}` 入队 |
+| GET | `/api/tasks/<id>` | 任务详情 + 日志（含流式思考过程） |
+| POST | `/api/tasks/<id>/cancel` | 取消排队/运行中的任务 |
+| POST | `/api/questions/<qid>` | 回答 `ask_question` 的问题 |
+| GET | `/api/files` / `/api/file` | 列目录 / 读文件（`&raw=1` 直接下载） |
+| POST | `/api/file` | 上传/覆盖文件（带 `base_sha256` 冲突检测） |
+| GET | `/api/ws` | WebSocket 事件流：`hello` / `task` / `log` / `log_append` / `question` / `file` |
+
+任务队列、日志、文件都存在手机端 `state/lan/`（`queue.json`、`logs/<任务>.jsonl`、`state.json` 权限 600），
+手机端重启后任务列表还在；上次没跑完的任务会标成「中断」。
 
 ---
 
@@ -297,7 +397,7 @@ chxhx config --no-safe-mode # 关闭
   判定拒绝时该工具**不会执行**，模型会收到“被拦截”的提示并换方案。
 - 没有写 `reason` 的调用直接放行（跳过审查），防止因为漏参数把任务卡死；
   审查请求本身失败（超时/限流/格式不对）也一律放行。
-- `finish`、`update_plan` 不做审查（纯记账，审查只会白烧额度）。
+- `finish`、`update_plan`、`ask_question` 不做审查（纯记账/澄清，审查只会白烧额度）。
 - 只读模式（`ask`/`review`）不审查：这两个模式本来就只能读，没必要再烧一次额度。
 - 每次工具调用多一次小请求；结论相同的调用会命中本地缓存，只审一次。
 
@@ -355,11 +455,28 @@ chxhx config --no-web  # 关闭（默认）
 ├── cache/
 ├── state/backups/       # 文件备份
 ├── state/snapshots/     # 工作区快照（最多 3 份，模型不可读）
+├── state/lan/           # 手机端局域网服务：queue.json、logs/、state.json（配对令牌，600）
 ├── legacy/              # 旧 AppForge 归档
 └── .install.json
 ```
 
 启动器：`$PREFIX/bin/chxhx`（或 `~/.local/bin/chxhx`）。除启动器外，全部文件都在 `ChxHx/` 下。
+
+主要模块（`ChxHx/chxhx/`）：
+
+| 文件 | 作用 |
+| --- | --- |
+| `cli.py` | 命令行入口与子命令（setup/do/ask/review/lan/web/...） |
+| `agent.py` | 自主 Agent 主循环（流式思考、指标、安全审查、快照、会话） |
+| `api.py` | DeepSeek 客户端（SSE 流式、ping 延迟、缓存命中率、余额） |
+| `tools.py` | 工具实现与 schema（含 `ask_question`） |
+| `config.py` | 配置读写（含 Off/Low/High/Max 思考档位） |
+| `prompts.py` | 系统提示与各模式提示词 |
+| `lan.py` | 手机端局域网服务：配对鉴权、权威任务队列、日志、文件、WebSocket |
+| `console.py` | 电脑端 Web 控制台：`127.0.0.1` 服务 + 到手机端的桥接与重连 |
+| `wsproto.py` | 纯标准库 WebSocket（握手 + 帧），零第三方依赖 |
+| `tariff.py` | 峰谷时段（梁文峰/梁文谷时间）与余额不足提醒文案 |
+| `templates/console/` | 电脑端控制台前端（index.html / styles.css / app.js） |
 
 查看：
 
@@ -376,7 +493,7 @@ chxhx paths
 | `api_key` | 空 | DeepSeek Key；也支持 `DEEPSEEK_API_KEY` |
 | `base_url` | `https://api.deepseek.com` | 兼容代理 |
 | `model` | `deepseek-flash` | 模型 |
-| `thinking` | `false` | 思考模式 |
+| `thinking` | `high` | 思考档位：`off` / `low` / `high` / `max` |
 | `max_steps` | `80` | 单次任务最大工具轮次 |
 | `max_tokens` | `16384` | 单次输出上限 |
 | `timeout` | `240` | HTTP 超时 |
@@ -400,7 +517,7 @@ DEEPSEEK_MODEL
 CHXHX_HOME
 CHXHX_WORKSPACE
 CHXHX_MATERIALS
-CHXHX_THINKING=1
+CHXHX_THINKING=high   # off / low / high / max（旧的 1/0 仍兼容）
 CHXHX_MAX_STEPS=80
 CHXHX_ALLOW_SHELL=0
 CHXHX_AUTO_VERIFY=0
@@ -442,4 +559,8 @@ config里面max_step自己改
 
 MIT。见 [LICENSE](LICENSE)。
 
-由 **1503Dev** 制作 · **ChxHx 1.0.4**
+由 **1503Dev** 制作 · **ChxHx 1.0.5**
+
+## 作者立场声明
+
+本项目采用 MIT 许可证。但作者个人不希望本项目及其衍生代码被 Anthropic, PBC 及其关联方用于模型训练、评测或相关管线的开发。这仅代表作者的个人立场，不构成对 MIT 许可证条款的修改或额外限制。

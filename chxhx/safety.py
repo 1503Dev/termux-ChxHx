@@ -101,9 +101,10 @@ class SafetyReviewer:
             api_key=getattr(cfg, "api_key", ""),
             base_url=getattr(cfg, "base_url", "https://api.deepseek.com"),
             model=getattr(cfg, "model", "deepseek-flash"),
-            thinking=False,
+            thinking="off",
             max_tokens=256,
             timeout=self.timeout,
+            stream=False,
             # 审查失败要立刻放行：安全模式不该因为限流把任务卡住
             max_retries=0,
         )

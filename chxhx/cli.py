@@ -10,7 +10,18 @@ from pathlib import Path
 from . import APP_NAME, AUTHOR, TAGLINE, VERSION_DISPLAY, __version__, appcli
 from .agent import run_agent
 from .apk import build_apk
-from .config import Config, find_project, load_app_meta, load_config, save_config
+from .config import (
+    DEFAULT_THINKING,
+    THINKING_LABELS,
+    THINKING_LEVELS,
+    Config,
+    find_project,
+    load_app_meta,
+    load_config,
+    normalize_thinking,
+    save_config,
+    thinking_label,
+)
 from .errors import AgentError, ApiError, BuildError, ChxhxError, ConfigError, MaterialError, RequirementError
 from .material import load_materials
 from .project import find_project_root, git_summary, project_context
@@ -79,6 +90,18 @@ HELP = {
         "只读代码审查，按严重程度输出问题与建议。",
         ["chxhx review", "chxhx review --diff"],
     ),
+    "lan": (
+        "chxhx lan [--port 8765] [--workspace DIR] [--show-code] [--new-code]",
+        "手机端局域网服务（权威源）+ Web 控制台：手机启动后，同一局域网的电脑浏览器\n"
+        "直接打开 http://手机IP:8765/ 输入配对码即可远控。",
+        ["chxhx lan", "chxhx lan --show-code", "chxhx lan --new-code"],
+    ),
+    "web": (
+        "chxhx web --phone IP:PORT [--code 配对码] [--port 8788] [--no-open]",
+        "可选：电脑本机反代控制台（手机端已能直接用浏览器远控，一般不需要这个）。\n"
+        "监听 127.0.0.1:<端口>，浏览器打开图形界面，经局域网 API/WebSocket 调用手机端。",
+        ["chxhx web --phone 192.168.1.5:8765", "chxhx web --phone 192.168.1.5:8765 --code K7M2QX"],
+    ),
     "fix": (
         "chxhx fix [任务] [--workspace DIR]",
         "运行测试并修复失败；不写任务时默认修复当前测试。",
@@ -125,11 +148,11 @@ HELP = {
     ),
     "snapshot": (
         "chxhx snapshot [list|create|restore|clear] [序号|ID] [--workspace DIR] [--yes]",
-        "工作区快照与覆盖回滚：纯本地文件复制。",
+        "工作区快照与覆盖回滚",
         [
             "chxhx snapshot                  # 查看当前工作区的快照",
             "chxhx snapshot create           # 立刻给当前工作区拍一份",
-            "chxhx snapshot restore 1        # 回到最近一份（快照之后新建的文件会被删除）",
+            "chxhx snapshot restore 1        # 回到最近一份",
             "chxhx snapshot restore 2 --yes  # 回到上一份，跳过确认",
         ],
     ),
@@ -203,7 +226,8 @@ def build_parser():
     p.add_argument("--api-key")
     p.add_argument("--base-url")
     p.add_argument("--model")
-    p.add_argument("--thinking", action="store_true")
+    p.add_argument("--thinking", choices=list(THINKING_LEVELS),
+                   help="思考档位：off / low / high / max（默认 high）")
     p.add_argument("--no-test", action="store_true")
 
     p = sub.add_parser("config", help="查看/修改配置")
@@ -212,8 +236,10 @@ def build_parser():
     p.add_argument("--base-url")
     p.add_argument("--model")
     p.add_argument("--max-steps", type=int)
-    p.add_argument("--thinking", dest="thinking", action="store_true", default=None)
-    p.add_argument("--no-thinking", dest="thinking", action="store_false")
+    p.add_argument("--thinking", dest="thinking", choices=list(THINKING_LEVELS), default=None,
+                   help="思考档位：off / low / high / max（默认 high）")
+    p.add_argument("--no-thinking", dest="thinking", action="store_const", const="off",
+                   help="等同 --thinking off")
     p.add_argument("--auto-verify", dest="auto_verify", action="store_true", default=None)
     p.add_argument("--no-auto-verify", dest="auto_verify", action="store_false")
     p.add_argument("--show", action="store_true")
@@ -255,7 +281,9 @@ def build_parser():
     p.add_argument("--new", action="store_true", help="强制新会话")
     p.add_argument("--max-steps", type=int)
     p.add_argument("--model")
-    p.add_argument("--think", action="store_true")
+    p.add_argument("--think", nargs="?", const="high", default=None, metavar="LEVEL",
+                   choices=list(THINKING_LEVELS),
+                   help="思考档位：off / low / high / max（不带值等于 high）")
     p.add_argument("--yes", action="store_true")
 
     p = sub.add_parser("do", help="一次性自主编码任务")
@@ -263,7 +291,9 @@ def build_parser():
     p.add_argument("--workspace", default=".")
     p.add_argument("--max-steps", type=int)
     p.add_argument("--model")
-    p.add_argument("--think", action="store_true")
+    p.add_argument("--think", nargs="?", const="high", default=None, metavar="LEVEL",
+                   choices=list(THINKING_LEVELS),
+                   help="思考档位：off / low / high / max（不带值等于 high）")
     p.add_argument("--no-verify", action="store_true")
     p.add_argument("--yes", action="store_true")
 
@@ -281,6 +311,20 @@ def build_parser():
     p.add_argument("--workspace", default=".")
     p.add_argument("--max-steps", type=int)
     p.add_argument("--yes", action="store_true")
+
+    p = sub.add_parser("lan", help="手机端局域网服务 + Web 控制台（电脑浏览器直接打开即可远控）")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--workspace", default=".")
+    p.add_argument("--show-code", action="store_true", help="只显示配对码，不启动服务")
+    p.add_argument("--new-code", action="store_true", help="换一个新配对码并显示")
+
+    p = sub.add_parser("web", help="可选：本机反代控制台（手机端已可直接用浏览器远控，一般不需要）")
+    p.add_argument("--phone", help="手机端地址，例如 192.168.1.5:8765")
+    p.add_argument("--code", help="手机端显示的配对码")
+    p.add_argument("--port", type=int, default=8788)
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
 
     p = sub.add_parser("test", help="运行项目测试（不调用 API）")
     p.add_argument("--workspace", default=".")
@@ -374,8 +418,8 @@ def _config_for_args(args):
         cfg.model = args.model
     if getattr(args, "max_steps", None):
         cfg.max_steps = max(5, min(400, args.max_steps))
-    if getattr(args, "think", False):
-        cfg.thinking = True
+    if getattr(args, "think", None):
+        cfg.thinking = normalize_thinking(args.think, cfg.thinking)
     if getattr(args, "no_verify", False):
         cfg.auto_verify = False
     if getattr(args, "no_shell", False):
@@ -409,8 +453,10 @@ def _print_agent_result(console, result):
     if result.summary:
         console.detail(result.summary, indent=2)
     console.print("")
-    console.detail("模式：%s · 步数：%d · 耗时：%s · Token：%s" % (
-        result.mode, result.steps, human_duration(result.elapsed), result.usage.get("total_tokens", 0)
+    cache_rate = float(getattr(result, "cache_hit_rate", 0.0) or 0.0)
+    console.detail("模式：%s · 步数：%d · 耗时：%s · Token：%s · 缓存命中：%s" % (
+        result.mode, result.steps, human_duration(result.elapsed), result.usage.get("total_tokens", 0),
+        ("%.0f%%" % (cache_rate * 100)) if cache_rate > 0 else "—",
     ), indent=2)
     if result.material_summary:
         console.detail("素材：%s" % result.material_summary, indent=2)
@@ -439,6 +485,21 @@ def _print_agent_result(console, result):
         console.error(result.error)
 
 
+def ask_thinking_level(console, default):
+    """让用户在 Off / Low / High / Max 四档里选一个。"""
+    default = normalize_thinking(default)
+    console.detail("思考模式档位：", indent=2)
+    for level in THINKING_LEVELS:
+        mark = "  ← 当前默认" if level == default else ""
+        console.detail("%-4s %s%s" % (level, THINKING_LABELS.get(level, level), mark), indent=4)
+    while True:
+        answer = console.ask("选择思考档位", default=default).strip().lower()
+        level = normalize_thinking(answer, "")
+        if level:
+            return level
+        console.warn("无效档位：%s，请输入 off / low / high / max。" % answer)
+
+
 def cmd_setup(args, cfg, console):
     console.section("配置 DeepSeek")
     console.detail("API Key 只保存在本机 config.json（权限 600）。", indent=2)
@@ -451,10 +512,13 @@ def cmd_setup(args, cfg, console):
     cfg.api_key = key
     cfg.base_url = args.base_url or console.ask("Base URL", default=cfg.base_url)
     cfg.model = args.model or console.ask("模型", default=cfg.model)
-    if args.thinking:
-        cfg.thinking = True
+    if getattr(args, "thinking", None):
+        cfg.thinking = normalize_thinking(args.thinking, cfg.thinking)
     elif sys.stdin.isatty():
-        cfg.thinking = console.confirm("开启思考模式？更慢但更适合复杂任务", default=cfg.thinking)
+        cfg.thinking = ask_thinking_level(console, cfg.thinking or DEFAULT_THINKING)
+    else:
+        cfg.thinking = normalize_thinking(cfg.thinking)
+    console.detail("思考档位：%s" % thinking_label(cfg.thinking), indent=2)
     save_config(cfg)
     console.ok("配置已保存：%s" % config_path())
     if not args.no_test:
@@ -482,7 +546,7 @@ def cmd_config(args, cfg, console):
         cfg.max_steps = max(5, min(400, args.max_steps))
         changed = True
     if args.thinking is not None:
-        cfg.thinking = args.thinking
+        cfg.thinking = normalize_thinking(args.thinking, cfg.thinking)
         changed = True
     if args.auto_verify is not None:
         cfg.auto_verify = args.auto_verify
@@ -522,6 +586,7 @@ def cmd_config(args, cfg, console):
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0
     console.section("chxhx 配置")
+    console.detail("思考档位：%s" % thinking_label(cfg.thinking), indent=2)
     console.detail(json.dumps(data, ensure_ascii=False, indent=2), indent=2)
     return 0
 
@@ -546,10 +611,26 @@ def _render_balance(console, cfg, balance):
         console.detail("充值余额  %s%s" % (info.symbol(), info.topped_up_balance), indent=4)
         console.detail("赠送余额  %s%s" % (info.symbol(), info.granted_balance), indent=4)
     console.print("")
+    _render_tariff(console, balance)
+    console.print("")
     if balance.is_available:
         console.ok("账户可用。")
     else:
         console.warn("账户当前不可用（余额不足或已停用），调用 API 会返回 402。")
+
+
+def _render_tariff(console, balance=None):
+    """峰谷时段提醒 + 余额不足提醒；文案/时段/阈值都在 chxhx/tariff.py 顶部。"""
+    from . import tariff
+
+    report = tariff.build_report(balance)
+    lines = report["lines"]
+    console.detail(lines[0], indent=2)
+    for line in lines[1:]:
+        console.detail(line, indent=4)
+    for warning in report["warnings"]:
+        console.print("")
+        console.warn(warning)
 
 
 def cmd_balance(args, cfg, console):
@@ -969,6 +1050,80 @@ def cmd_fix(args, cfg, console, req):
     return code
 
 
+def cmd_lan(args, cfg, console, req):
+    """手机端局域网服务：ChxHx 的权威源（任务队列 / 状态 / 日志 / 文件）。"""
+    from . import lan
+
+    workspace = ensure_allowed_workspace(_workspace(args.workspace))
+    workspace.mkdir(parents=True, exist_ok=True)
+    if not cfg.api_key and not (args.show_code or args.new_code):
+        console.warn("尚未配置 DeepSeek API Key：手机端收到任务后会因缺少 Key 失败。先运行 chxhx setup。")
+    server = lan.LanServer(cfg, workspace, host=args.host, port=args.port, console=console)
+    if args.new_code:
+        server.rotate_code()
+        console.ok("新的配对码：%s" % server.pair_code)
+        return 0
+    if args.show_code:
+        console.print(server.pair_code)
+        return 0
+    httpd = lan.build_server(server)
+    server.start()
+    ip = lan.local_ip()
+    console.section("ChxHx 手机端局域网服务")
+    console.detail("监听：http://%s:%d（本机 %s:%d）" % (ip, server.port, "127.0.0.1", server.port), indent=2)
+    console.detail("配对码：%s（在电脑浏览器里输入）" % server.pair_code, indent=2)
+    console.detail("工作区：%s" % workspace, indent=2)
+    console.detail("权威源在这里：任务队列、运行状态、日志、文件都由手机端保存。", indent=2)
+    console.print("")
+    console.ok("电脑浏览器直接打开：http://%s:%d/  输入配对码即可远控（电脑不用装 chxhx/termux）" % (ip, server.port))
+    console.info("手机自己也能用浏览器打开 http://127.0.0.1:%d/ 当控制台。按 Ctrl+C 停止服务。" % server.port)
+    try:
+        httpd.serve_forever(poll_interval=0.3)
+    finally:
+        server.stop()
+        httpd.server_close()
+    return 0
+
+
+def cmd_web(args, cfg, console, req):
+    """电脑端 Web 控制台：本机 127.0.0.1 提供界面，桥接到手机端。"""
+    from . import console as webconsole
+
+    phone = args.phone
+    if not phone:
+        phone = console.ask("手机端地址（例如 192.168.1.5:%d）" % 8765, default="")
+    if not phone:
+        console.error(
+            "需要 --phone IP:PORT，例如：chxhx web --phone 192.168.1.5:8765\n"
+            "提示：手机端 chxhx lan 已经自带 Web 控制台，电脑浏览器直接打开 http://手机IP:8765/ 即可远控，"
+            "不需要在电脑上跑 chxhx web。"
+        )
+        return 2
+    try:
+        httpd, bridge = webconsole.build_server(
+            phone, port=args.port, host=args.host, code=args.code or "",
+        )
+    except OSError as exc:
+        console.error("无法监听 %s:%s：%s" % (args.host, args.port, exc))
+        return 1
+    bridge.start()
+    url = "http://%s:%d/" % ("127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host, args.port)
+    console.section("ChxHx 电脑端 Web 控制台")
+    console.detail("界面地址：%s" % url, indent=2)
+    console.detail("手机端：%s（%s）" % (bridge.phone, "已配对" if bridge.token else "等待配对"), indent=2)
+    if not bridge.token:
+        console.info("打开界面后输入手机端 chxhx lan 显示的配对码；也可以下次加 --code 配对码直接连。")
+    console.info("按 Ctrl+C 停止控制台。")
+    if not args.no_open:
+        webconsole.open_browser(url)
+    try:
+        httpd.serve_forever(poll_interval=0.3)
+    finally:
+        bridge.stop()
+        httpd.server_close()
+    return 0
+
+
 def cmd_chat(args, cfg, console, req):
     if getattr(args, "project", ".") not in (".", ""):
         args.workspace = str(find_project(args.project, projects_dir=cfg.projects_path()))
@@ -1141,6 +1296,8 @@ def main(argv=None):
         "fix": cmd_fix,
         "test": cmd_test,
         "run": cmd_run,
+        "lan": cmd_lan,
+        "web": cmd_web,
         "materials": cmd_materials,
         "sessions": cmd_sessions,
         "snapshot": cmd_snapshot,

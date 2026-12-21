@@ -150,10 +150,11 @@ class CliTests(unittest.TestCase):
             self.assertEqual(main(["backup", "clear", "--yes"]), 0)
         self.assertIn("已经是空的", out.getvalue())
 
-    def test_version_is_1_0_4(self):
+    def test_version_matches_pyproject(self):
         from chxhx import __version__
 
-        self.assertEqual(__version__, "1.0.4")
+        pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('version = "%s"' % __version__, pyproject)
 
 
 if __name__ == "__main__":

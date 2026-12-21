@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.0.5 2026-12-20
+
+本月最后一次更新
+
+新功能
+
+- `chxhx balance`（以及 `chat` 里的 `/balance`）新增**梁文峰谷时段提醒**。
+- 余额不足5块钱时自动提醒（仅对CNY生效）。
+- 新增 `ChxHx/__init__.py`（仅作包标记，不参与打包）：让在上级工作区目录执行
+  `python -m unittest discover -v` 时也能递归发现 `ChxHx/tests`。
+- 传输思考内容，实时打到终端。`DeepSeekClient(stream=False)` 保留非流式兼容路径。
+- 每次工具调用显示缓存命中率，整轮结束的摘要里也加了缓存命中。
+- 新增 `ask_question` 需求模糊时由模型主动提多选问题，同时也让用户有点参与感
+  `ToolContext.ask_handler` 让它可被局域网/Web 控制台接管
+- `review`允许调用run_command
+
+修复
+
+1. `chxhx lan` 手机端：电脑端发来的任务以前要等 agent 输出才在手机终端出现，
+   现在「任务已入队 / 开始执行任务 / 等待电脑回答 / 任务结束 / 取消」都会实时回显在手机终端
+   （`LanServer.log(..., echo=True)`，去重不重复打印 agent 自己的输出）。
+2. 桥接的转发路径改为精确前缀匹配（`_proxy_allowed`），`/api/tasksfoo` 这类路径
+   不再被转到手机端，直接返回 404。
+3. 控制台前端 `ask_question` 选项框 `name` 的兜底与提交逻辑不一致（问题缺 `id` 时取不到答案），已统一。
+
 ## 1.0.4 2026-12-15
 
 新功能

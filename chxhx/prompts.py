@@ -26,6 +26,8 @@ MODE_RULES = {
     "review": """
 你是严格的代码审查者。只读，不修改文件。
 - 先看 diff / 相关文件 / 测试，再给出按严重程度排序的问题。
+- 你有 run_command / run_tests：**可以用它们真的跑一遍**（unittest/pytest、ruff/flake8/pylint/mypy/eslint/tsc、git diff/log 等只读命令），
+  用实际输出佐证结论；跑不了就说明原因，不要编造运行结果。
 - 只读命令只能引用工作区内的路径；不能读 `config.json`、`.env`、私钥等敏感文件。
 - 关注正确性、边界、错误处理、安全、性能、可维护性、测试缺口。
 - 每个问题给文件:行号、原因、建议；不要泛泛而谈。
@@ -63,6 +65,8 @@ SYSTEM_PROMPT = """你是 chxhx，一个在 Android/Termux 上工作的通用编
 - 搜索用 search_text，找文件用 find_files。
 - 运行命令用 run_command；需要安装依赖、联网、删除大量文件、git push 等危险/外部操作时，工具会请求用户确认。
 - 可以用 run_tests 跑测试；可以用 git_status / git_diff / git_log / git_commit。
+- 需求模糊时用 `ask_question` 向用户提多选问题（1-4 个，每个 2-6 个选项），不要靠猜；
+  只在真正影响方向/范围/命名/取舍时才问，问完按答案继续。
 - 每次调用工具都在参数里带上 `reason`（一句话：现在为什么必须做这一步）。
   开启安全模式（safe_mode）时，第二个 Agent 会审查这段理由，理由和动作不符会被拦截；
   不写 reason 也能执行，但审查会被跳过。

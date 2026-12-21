@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>ChxHx 控制台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2314181d'/%3E%3Cpath d='M18 4 8 18h6l-2 10 12-15h-7z' fill='%23f2b544'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <div class="glow"></div>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18"><path d="M13.5 2 5 14h5.2L9 22l9-12.6h-5.4z" fill="currentColor"/></svg>
+        </span>
+        <div class="brand-text">
+          <div class="brand-title">ChxHx 控制台</div>
+          <div class="brand-sub">手机端局域网直连</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="phoneLabel" class="pill pill-muted">手机端：—</span>
+        <span id="statusPill" class="pill pill-warn"><i class="dot"></i><span id="statusText">连接中…</span></span>
+        <button id="pairButton" class="btn btn-ghost">配对 / 重连</button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner hidden"></div>
+
+    <div class="layout">
+      <aside class="sidebar panel">
+        <div class="panel-head">
+          <span class="panel-title">任务队列</span>
+          <span id="queueMeta" class="muted small">—</span>
+        </div>
+        <div id="taskList" class="task-list">
+          <div class="empty">还没有任务。写下需求，手机端会立刻开始。</div>
+        </div>
+        <div class="panel-foot">
+          <div id="workspaceLabel" class="muted small ellipsis">工作区：—</div>
+          <button id="refreshButton" class="btn btn-ghost small">刷新状态</button>
+        </div>
+      </aside>
+
+      <main class="main">
+        <section class="composer panel">
+          <div class="composer-head">
+            <span class="panel-title">下发给手机端的任务</span>
+            <span class="kbd-hint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd> 发送</span>
+          </div>
+          <textarea id="prompt" rows="3" placeholder="描述任务，例如：给 balance 指令加峰谷时段提醒，并补上测试"></textarea>
+          <div class="composer-row">
+            <label class="field">
+              <span>模式</span>
+              <select id="mode">
+                <option value="code">code · 自主改代码</option>
+                <option value="ask">ask · 只读问答</option>
+                <option value="review">review · 代码审查</option>
+              </select>
+            </label>
+            <label class="field field-narrow">
+              <span>最大步数</span>
+              <input id="maxSteps" type="number" min="5" max="400" placeholder="默认">
+            </label>
+            <div class="composer-actions">
+              <button id="cancelButton" class="btn btn-danger hidden">停止当前任务</button>
+              <button id="sendButton" class="btn btn-primary">发送到手机端 ▶</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="runpanel panel">
+          <div class="panel-head">
+            <span class="panel-title">运行状态 / 实时日志</span>
+            <span id="runMeta" class="muted small">空闲</span>
+          </div>
+          <div id="questionBox" class="question-box hidden"></div>
+          <div id="log" class="log"></div>
+        </section>
+      </main>
+
+      <section class="files panel">
+        <div class="panel-head">
+          <span class="panel-title">手机工作区文件</span>
+          <span id="fileMeta" class="muted small">—</span>
+        </div>
+        <div class="crumbs" id="crumbs"></div>
+        <div class="file-actions">
+          <label class="btn btn-ghost small upload-label">
+            上传到当前目录
+            <input id="uploadInput" type="file" hidden>
+          </label>
+          <button id="filesRefresh" class="btn btn-ghost small">刷新</button>
+        </div>
+        <div id="fileList" class="file-list">
+          <div class="empty">连接后显示手机端工作区文件。</div>
+        </div>
+        <div id="editor" class="editor hidden">
+          <div class="editor-head">
+            <span id="editorPath" class="mono small ellipsis">—</span>
+            <div class="editor-tools">
+              <button id="saveFile" class="btn btn-primary small">保存</button>
+              <button id="downloadFile" class="btn btn-ghost small">下载</button>
+              <button id="closeEditor" class="btn btn-ghost small">关闭</button>
+            </div>
+          </div>
+          <textarea id="editorContent" spellcheck="false"></textarea>
+          <div id="editorHint" class="muted small">保存会带上手机端版本号校验，冲突会提示先下载最新版。</div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts"></div>
+
+  <div id="pairModal" class="modal hidden">
+    <div class="modal-card">
+      <h2>与手机端配对</h2>
+      <p class="muted">在手机 Termux 运行 <code>chxhx lan</code>，把它显示的 6 位配对码填进来。</p>
+      <input id="pairCode" class="mono code-input" placeholder="K7M2QX" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false">
+      <div class="modal-actions">
+        <button id="pairClose" class="btn btn-ghost">取消</button>
+        <button id="pairSubmit" class="btn btn-primary">配对并接入</button>
+      </div>
+      <div id="pairError" class="error-text"></div>
+    </div>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

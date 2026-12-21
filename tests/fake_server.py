@@ -52,6 +52,8 @@ class _FakeHandler(BaseHTTPRequestHandler):
             )
             return
         message = {"role": "assistant", "content": action.get("content", "")}
+        if action.get("reasoning"):
+            message["reasoning_content"] = action["reasoning"]
         finish_reason = "stop"
         if tool:
             name = tool["name"]
@@ -64,6 +66,13 @@ class _FakeHandler(BaseHTTPRequestHandler):
                 }
             ]
             finish_reason = "tool_calls"
+        usage = action.get("usage") or {
+            "prompt_tokens": 100 + index,
+            "completion_tokens": 20,
+            "total_tokens": 120 + index,
+            "prompt_cache_hit_tokens": 0,
+            "prompt_cache_miss_tokens": 100 + index,
+        }
         response = {
             "id": "chatcmpl-fake-%d" % (index + 1),
             "object": "chat.completion",
@@ -77,16 +86,69 @@ class _FakeHandler(BaseHTTPRequestHandler):
                     "logprobs": None,
                 }
             ],
-            "usage": {
-                "prompt_tokens": 100 + index,
-                "completion_tokens": 20,
-                "total_tokens": 120 + index,
-                "prompt_cache_hit_tokens": 0,
-                "prompt_cache_miss_tokens": 100 + index,
-            },
+            "usage": usage,
             "system_fingerprint": "fake",
         }
+        if payload.get("stream"):
+            self._send_sse(self._stream_chunks(index, action, message, finish_reason, usage))
+            return
         self._send_json(response)
+
+    def _stream_chunks(self, index, action, message, finish_reason, usage):
+        """把一条完整响应拆成 OpenAI 风格的 SSE delta 序列。"""
+        base = {
+            "id": "chatcmpl-fake-%d" % (index + 1),
+            "object": "chat.completion.chunk",
+            "created": 1700000000 + index,
+            "model": "deepseek-flash",
+        }
+        chunks = []
+
+        def choice(delta, reason=None):
+            item = dict(base)
+            item["choices"] = [{"index": 0, "delta": delta, "finish_reason": reason}]
+            return item
+
+        if message.get("reasoning_content"):
+            chunks.append(choice({"role": "assistant", "reasoning_content": message["reasoning_content"]}))
+        if message.get("content"):
+            chunks.append(choice({"role": "assistant", "content": message["content"]}))
+        for call in message.get("tool_calls") or []:
+            function = call["function"]
+            chunks.append(choice({"tool_calls": [{
+                "index": 0, "id": call["id"], "type": "function",
+                "function": {"name": function["name"], "arguments": ""},
+            }]}))
+            arguments = function["arguments"]
+            half = max(1, len(arguments) // 2)
+            chunks.append(choice({"tool_calls": [{
+                "index": 0, "function": {"arguments": arguments[:half]},
+            }]}))
+            chunks.append(choice({"tool_calls": [{
+                "index": 0, "function": {"arguments": arguments[half:]},
+            }]}))
+        chunks.append(choice({}, finish_reason))
+        tail = dict(base)
+        tail["choices"] = []
+        tail["usage"] = usage
+        chunks.append(tail)
+        return chunks
+
+    def _send_sse(self, chunks):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            for chunk in chunks:
+                line = "data: %s\n\n" % json.dumps(chunk, ensure_ascii=False)
+                self.wfile.write(line.encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except OSError:
+            pass
+        self.close_connection = True
 
 
 DEFAULT_BALANCE = {
